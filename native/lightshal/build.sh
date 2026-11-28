@@ -3,6 +3,8 @@
 NDK=${NDK:-$ANDROID_NDK_HOME}
 BIN="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin"
 [ -x "$BIN/clang" ] || BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+# TAG_ONLY=1: only the arm64 kernel named by TAG (the armv7 module is built once, without it)
+if [ -z "$TAG_ONLY" ]; then
 OUT=${1:-../../app/src/main/assets/engines/common/lights.default.so}
 mkdir -p "$(dirname "$OUT")"
 "$BIN/clang" --target=armv7a-linux-androideabi21 -march=armv7-a -mthumb -Os -fPIC -shared \
@@ -10,6 +12,7 @@ mkdir -p "$(dirname "$OUT")"
   -Wl,--hash-style=sysv -Wl,-z,norelro -Wl,--build-id=none -Wl,--no-undefined -Wl,-soname,lights.default.so \
   -o "$OUT" lights_hal.c -lc
 "$BIN/llvm-strip" "$OUT" 2>/dev/null || true
+fi
 # the same module for arm64 guests: one kernel at a time (TAG=<api>), so that the others keep the file they were tested with
 if [ -n "$TAG" ]; then
 OUT64="../../app/src/main/assets/engines/n64-$TAG/system#lib64#hw#lights.default.so"

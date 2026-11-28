@@ -3,13 +3,16 @@ import os
 import sys
 import subprocess
 import glob
+import shutil
+import tempfile
 
 def find_ndk():
     candidates = [
         os.environ.get("ANDROID_NDK_HOME"),
         os.environ.get("NDK_HOME"),
     ]
-    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk")
+    sdk = (os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+           or os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk"))
     if os.path.isdir(os.path.join(sdk, "ndk")):
         for d in sorted(os.listdir(os.path.join(sdk, "ndk")), reverse=True):
             candidates.append(os.path.join(sdk, "ndk", d))
@@ -22,11 +25,28 @@ def find_ndk():
                 return c, bin_dir
     raise RuntimeError("Could not find Android NDK")
 
-def run(cmd, cwd=None):
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ASSETS = os.path.join(REPO, "app", "src", "main", "assets", "engines")
+BUILD_ENV = os.environ.copy()
+
+
+def run(cmd, cwd=None, env=None):
     print(" ".join(cmd))
-    res = subprocess.run(cmd, cwd=cwd)
+    res = subprocess.run(cmd, cwd=cwd, env=env)
     if res.returncode != 0:
         sys.exit(f"Failed with code {res.returncode}: {' '.join(cmd)}")
+
+
+def sh_in(component, script="build.sh", *args, env_extra=None):
+    """Run one of the component scripts from its own directory (they write through ../..)."""
+    env = dict(BUILD_ENV)
+    if env_extra:
+        env.update(env_extra)
+    cmd = ["sh", script, *args]
+    print(f"[{component}] " + " ".join(cmd))
+    res = subprocess.run(cmd, cwd=os.path.join(REPO, "native", component), env=env)
+    if res.returncode != 0:
+        sys.exit(f"Failed with code {res.returncode}: {component}/{script} {' '.join(args)}")
 
 def main():
     ndk_dir, bin_dir = find_ndk()
@@ -34,7 +54,18 @@ def main():
     strip = os.path.join(bin_dir, "llvm-strip.exe" if os.name == "nt" else "llvm-strip")
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     assets = os.path.join(repo_root, "app", "src", "main", "assets", "engines")
-    
+
+    BUILD_ENV.update({"NDK": ndk_dir, "ANDROID_NDK_HOME": ndk_dir})
+    if not shutil.which("python"):
+        # the component scripts call "python gen.py"; a CI runner only has python3
+        shim = tempfile.mkdtemp(prefix="aemu-python-")
+        if os.name == "nt":
+            with open(os.path.join(shim, "python.bat"), "w") as f:
+                f.write(f'@"{sys.executable}" %*\n')
+        else:
+            os.symlink(sys.executable, os.path.join(shim, "python"))
+        BUILD_ENV["PATH"] = shim + os.pathsep + BUILD_ENV.get("PATH", "")
+
     sysroot = os.path.join(ndk_dir, "toolchains", "llvm", "prebuilt", 
                            "windows-x86_64" if os.name == "nt" else "linux-x86_64", "sysroot")
     arm_lib = os.path.join(sysroot, "usr", "lib", "arm-linux-androideabi", "21")
@@ -76,7 +107,6 @@ def main():
          "-Wl,--hash-style=sysv", "-Wl,-z,norelro", "-Wl,--no-undefined", "-Wl,-soname,libashmemshim.so",
          "-Wl,--build-id=none", "-o", out_ashmem_kk, "ashmem.c", "-lc"], cwd=shim_dir)
     subprocess.run([strip, out_ashmem_kk])
-    import shutil
     shutil.copy2(out_ashmem_kk, os.path.join(gb_dir, "libashmemshim.so"))
 
     # 2. lightshal: lights.default.so
@@ -165,6 +195,75 @@ def main():
     subprocess.run([strip, out_split])
 
     print("=== All native guest components compiled successfully! ===")
+
+    if "--all" in sys.argv[1:]:
+        build_all_native(clang, strip)
+
+
+def build_all_native(clang, strip):
+    """Everything else under native/, in the order the pieces depend on each other."""
+    native = os.path.join(REPO, "native")
+    tags = sorted((d for d in os.listdir(os.path.join(native, "guest64"))
+                   if d.isdigit() and os.path.isdir(os.path.join(native, "guest64", d))), key=int)
+
+    def engine(tag, name):
+        return os.path.join(ASSETS, "n64-" + tag, name)
+
+    def has_asset(tag, prefix):
+        """Guest paths are flattened to one directory per kernel, with '#' standing for '/'."""
+        d = os.path.join(ASSETS, "n64-" + tag)
+        return os.path.isdir(d) and any(f.startswith(prefix) for f in os.listdir(d))
+
+    # the pieces that always go to the same place: the guest shim, the HALs, the GL helpers
+    # (lightshal's armv7 module is already built by the core pass above)
+    for comp in ("guestshim", "sensorshal", "camerahal", "audiohal",
+                 "apwrap", "hostjni", "glbuf", "glroute", "glsplit", "gles1fix"):
+        sh_in(comp)
+
+    # the arm64 engine: the static runner and the binder daemon per kernel
+    for tag in tags:
+        sh_in("guest64", "build.sh", tag)
+
+    # lights: the arm64 module of every kernel; the armv7 one was built once above
+    for tag in tags:
+        if has_asset(tag, "system#lib64#hw#lights."):
+            sh_in("lightshal", "build.sh", env_extra={"TAG": tag, "TAG_ONLY": "1"})
+
+    # the GLES bridge: the host renderer once, the guest driver into every kernel that carries an egl directory
+    sh_in("glbridge", "build.sh", *[t for t in tags if has_asset(t, "system#lib64#egl#")])
+    sh_in("glbridge", "build32.sh")
+
+    # camera: the legacy HAL up to 8.1, the camera3 HAL from 9.0 (29 also gets MIUI's vendor tag table)
+    for tag in tags:
+        if int(tag) <= 27:
+            sh_in("camerahal", "build.sh", env_extra={"TAG": tag})
+        elif os.path.isfile(engine(tag, "system#lib64#hw#camera.default.so")):
+            sh_in("camerahal", "build3.sh", tag, *(["camera_tags_29.h"] if tag == "29" else []))
+
+    # gralloc: the wrapper over AOSP's module, 6.0's system-side copy, and 17's stable-C mapper
+    for tag in tags:
+        if os.path.isfile(engine(tag, "vendor#lib64#libgralloc_aosp.so")):
+            sh_in("grallocwrap", "build.sh", tag)
+    if os.path.isfile(engine("23", "system#lib64#libgralloc_aosp.so")):
+        sh_in("grallocwrap", "build23.sh")
+    if os.path.isdir(os.path.join(ASSETS, "n64-37")):
+        sh_in("gralloc5", "build.sh", "37")
+
+    # composer and power: the kernels whose vendor partition has a hw directory (they read the engine's gralloc)
+    for tag in tags:
+        if has_asset(tag, "vendor#lib64#hw#"):
+            sh_in("hwchal", "build.sh", tag)
+            sh_in("powerhal", "build.sh", tag)
+
+    # the Java stubs (android.jar and d8 from the SDK) and the binder daemon of the 1.x translator
+    sh_in("gueststubs")
+    out = os.path.join(REPO, "app", "src", "main", "jniLibs", "arm64-v8a", "libsensesbinderd.so")
+    run([clang, "--target=aarch64-linux-android26", "-O2", "-D_GNU_SOURCE", "-Wall", "-Wno-unused-function",
+         "-o", out, os.path.join(native, "sensesbinderd", "sensesbinderd.c")], cwd=REPO, env=BUILD_ENV)
+    subprocess.run([strip, out], env=BUILD_ENV)
+
+    print("=== Every component under native/ was rebuilt ===")
+
 
 if __name__ == "__main__":
     main()
