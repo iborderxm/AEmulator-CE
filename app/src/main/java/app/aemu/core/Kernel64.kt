@@ -32,14 +32,6 @@ enum class Kernel64(
     /** the emulated volume is announced again when the user starts: the storage service of 13+ drops a volume that
      *  shows up before the user's media provider is known ("does not support external storage") */
     val volumeAtUserStart: Boolean = false,
-    /** the name in system/lib/egl under which 32-bit programs find libGLES_route (native/glroute): their own drawing
-     *  goes to the phone's GPU through the 4.4 engine's bridge (served by glserverd), hwui stays on SwiftShader. They run in the translator, where a software renderer gives about
-     *  one frame a second. null: this kernel has no bridge and they draw with its software renderer. */
-    val gpuBridge32: String? = null,
-    /** 32-bit programs get the open bridge (native/glbridge, armv7) under that name instead of glroute: hwui and
-     *  Chromium draw on the phone's GPU too (the 4.4 engine's closed bridge has no EGLImage of a texture), with the
-     *  engine's 32-bit SwiftShader behind it */
-    val gpuBridge32Open: Boolean = false,
     /**
      * SurfaceFlinger is told to compose every layer itself (its own debug call 1008). 11: over the 8.1 composer
      * service its layers stay "device" ones, which the framebuffer composer never draws: a black screen.
@@ -232,7 +224,7 @@ enum class Kernel64(
                 "825000 728000 633000 543000 413000 275000 206000 165000 138000\n"),
         procFiles = mapOf("asound/cards" to "--- no soundcards ---\n")),
     // Android 6.0
-    A6("23", 23..23, gpuBridge32 = "libGLES.so", gpuBridge32Open = true, gpuBridge64 = true, gpuBridgeMode = "3", registeredNetwork = true, exynosHandles = true, irFollowsHal = true, wideAudioFormat = true, xmlSettings = true, bootImageInCache = true, ethernetStandIn = true, treble = false, eglDir = "system/lib64/egl", gles = "1", absentFeatures = emptyList(),
+    A6("23", 23..23, gpuBridge64 = true, gpuBridgeMode = "3", registeredNetwork = true, exynosHandles = true, irFollowsHal = true, wideAudioFormat = true, xmlSettings = true, bootImageInCache = true, ethernetStandIn = true, treble = false, eglDir = "system/lib64/egl", gles = "1", absentFeatures = emptyList(),
         // Qualcomm's boot animation (MIUI 9) reads the list of sound cards and takes a missing file for an open one
         // (it dies at once and the boot goes on without an animation); the phone's own list is not readable
         procFiles = mapOf("asound/cards" to "--- no soundcards ---\n"),

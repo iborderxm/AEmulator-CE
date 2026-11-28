@@ -33,7 +33,6 @@
     <string name="help_title">Supported firmware</string>
     <string name="help_text">• Android 2.3–4.4: 32-bit ARM firmware, runs through QEMU.\n• Android 5.0–17: arm64 firmware and GSIs, run natively on the phone.\n\nFormats:\n• CWM/TWRP recovery ZIP (MIUI, CyanogenMod, ports, most custom ROMs);\n• Samsung: Odin .tar / .tar.md5 or a ZIP with AP_*.tar.md5;\n• Google factory images (.tgz / .zip);\n• system.img (ext4, sparse), TWRP backup system.ext4.win;\n• OTA with system.new.dat(.br) + system.transfer.list.\n\nBest if the archive contains boot.img: the service start order is taken from it.</string>
     <string name="vs_screen">Guest screen</string>
-    <string name="vs_fixed_2x">Android 2.x uses a fixed 480×800 screen at 240 dpi.</string>
     <string name="vs_screen_hint">A smaller screen makes the system faster.</string>
     <string name="vs_perf">Performance</string>
     <string name="vs_gpu">Phone GPU</string>
@@ -42,11 +41,6 @@
     <string name="vs_hwui_sub">Smoother, but some firmware shows artifacts.</string>
     <string name="vs_jit">Dalvik JIT</string>
     <string name="vs_jit_sub">Faster; without it fussy firmware is more reliable.</string>
-    <string name="vs_legacy">Fallback 2.x engine</string>
-    <string name="vs_legacy_sub">The older Desire HD engine: GLES 1.x only, 480×800 screen. Use it if the main engine fails.</string>
-    <string name="vs_native32">Hardware 32-bit execution</string>
-    <string name="vs_native32_sub">Direct execution on CPU (AArch32 EL0) bypassing translators; huge performance boost.</string>
-    <string name="vs_native32_unsupported">Hardware 32-bit (AArch32 EL0) is not supported by your device CPU; QEMU translation used.</string>
     <string name="vs_lowram">Low memory mode</string>
     <string name="vs_lowram_sub">ro.config.low_ram — the system saves memory.</string>
     <string name="vs_proxy">Modern TLS proxy</string>

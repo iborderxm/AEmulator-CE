@@ -35,14 +35,10 @@ data class VmSettings(
     /** full diagnostics: the translator's own log, the binder daemon's transactions, the guest syscalls */
     val verboseLog: Boolean = false,
     val mtMode: Int = 0,
-    /** старый движок для 2.x (GL через pbuffer, только GLES 1.x) — запасной вариант */
-    val legacyEngine: Boolean = false,
     /** guest RAM budget in MB, 0 = automatic */
     val ramMb: Int = 0,
     /** emulate the radio (RIL); off = tablet-like firmware without telephony */
     val radio: Boolean = true,
-    /** hardware 32-bit (AArch32 EL0) bypass without translator on supported CPUs */
-    val native32: Boolean = false,
     /** IMEI reported by the fake modem; blank = default sample IMEI */
     val imei: String = "",
     /** extra qemu options; KEY=VALUE tokens are passed as environment variables */
@@ -53,8 +49,8 @@ data class VmSettings(
         .put("gpu", gpu).put("hwui", hwui).put("jit", jit).put("fullDexopt", fullDexopt).put("fbHz", fbHz)
         .put("touchHz", touchHz).put("netProxy", netProxy).put("lowRam", lowRam)
         .put("showFrame", showFrame).put("showNavBar", showNavBar).put("navKeys", navKeys).put("navSize", navSize)
-        .put("keepScreenOn", keepScreenOn).put("showLed", showLed).put("verboseLog", verboseLog).put("mtMode", mtMode).put("legacyEngine", legacyEngine)
-        .put("ramMb", ramMb).put("radio", radio).put("native32", native32).put("imei", imei).put("qemuArgs", qemuArgs)
+        .put("keepScreenOn", keepScreenOn).put("showLed", showLed).put("verboseLog", verboseLog).put("mtMode", mtMode)
+        .put("ramMb", ramMb).put("radio", radio).put("imei", imei).put("qemuArgs", qemuArgs)
 
     companion object {
         const val NAV_DEFAULT = "back,home,recents,menu"
@@ -94,10 +90,8 @@ data class VmSettings(
                 showLed = o.optBoolean("showLed", d.showLed),
                 verboseLog = o.optBoolean("verboseLog", d.verboseLog),
                 mtMode = o.optInt("mtMode", d.mtMode),
-                legacyEngine = o.optBoolean("legacyEngine", false),
                 ramMb = o.optInt("ramMb", 0),
                 radio = o.optBoolean("radio", true),
-                native32 = o.optBoolean("native32", false),
                 imei = o.optString("imei", ""),
                 qemuArgs = o.optString("qemuArgs", ""),
             )
@@ -188,11 +182,7 @@ data class GuestImage(
     val displayVersion: String get() = "Android $release (API $api)"
 
     /** Движок с учётом выбора пользователя. */
-    fun effective(): GuestImage = copy(engine = when {
-        abi == "arm64-v8a" -> Engine.N64
-        settings.legacyEngine && api < 14 -> Engine.GB
-        else -> Engine.KK
-    })
+    fun effective(): GuestImage = copy(engine = Engine.N64)
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id).put("name", name).put("release", release).put("api", api)

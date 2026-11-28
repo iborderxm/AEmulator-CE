@@ -9,11 +9,13 @@ mkdir -p "$(dirname "$OUT")"
   -fvisibility=hidden -fno-stack-protector -ffreestanding -fno-builtin -Wl,--hash-style=sysv -Wl,-z,norelro -Wl,--no-undefined \
   -Wl,-soname,libaemushim.so -Wl,--build-id=none -o "$OUT" aemushim.c crash.c -lc
 "$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-strip" "$OUT" 2>/dev/null || true
-# пустая программа вместо iptables/ip6tables
+# пустая программа вместо iptables/ip6tables — только для старых 32-битных движков
 BIN="$(dirname "$CC")"
-"$CC" --target=armv7a-linux-androideabi21 -nostdlib -static -Wl,--build-id=none \
-  -o "$(dirname "$OUT")/aemu_true.so" true.S
-"$BIN/llvm-strip" "$(dirname "$OUT")/aemu_true.so" 2>/dev/null || true
+if [ -z "$AEMU_CURRENT_ONLY" ]; then
+  "$CC" --target=armv7a-linux-androideabi21 -nostdlib -static -Wl,--build-id=none \
+    -o "$(dirname "$OUT")/aemu_true.so" true.S
+  "$BIN/llvm-strip" "$(dirname "$OUT")/aemu_true.so" 2>/dev/null || true
+fi
 # прослойка для динамического recovery (TWRP): «смонтированные» разделы и перезагрузка через хост
 "$CC" --target=armv7a-linux-androideabi21 -march=armv7-a -mthumb -Os -fPIC -shared -nostdlib \
   -fvisibility=hidden -fno-stack-protector -ffreestanding -fno-builtin -Wl,--hash-style=sysv -Wl,-z,norelro -Wl,--no-undefined \

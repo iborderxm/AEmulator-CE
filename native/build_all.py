@@ -72,6 +72,15 @@ def main():
 
     print(f"Using NDK Clang: {clang}")
 
+    # The 32-bit guest components below (guest shim, HALs, the GL helpers, the 1.x translator pieces)
+    # are no longer shipped: this build runs arm64 firmware natively. Their sources stay for reference
+    # and are built only on request with --legacy.
+    if "--legacy" not in sys.argv[1:]:
+        print("=== 32-bit guest components are skipped (pass --legacy to build them) ===")
+        if "--all" in sys.argv[1:]:
+            build_all_native(clang, strip)
+        return
+
     # 1. guestshim: libaemushim.so, aemu_true.so, librecshim.so
     shim_dir = os.path.join(repo_root, "native", "guestshim")
     common_dir = os.path.join(assets, "common")
@@ -96,10 +105,8 @@ def main():
          "-Wl,--build-id=none", "-o", out_rec, "recshim.c", "-lc"], cwd=shim_dir)
     subprocess.run([strip, out_rec])
 
-    # ashmem: libashmemshim.so for GB and KK
-    gb_dir = os.path.join(assets, "gb")
+    # ashmem: libashmemshim.so for the 32-bit engine
     kk_dir = os.path.join(assets, "kk")
-    os.makedirs(gb_dir, exist_ok=True)
     os.makedirs(kk_dir, exist_ok=True)
     out_ashmem_kk = os.path.join(kk_dir, "libashmemshim.so")
     run([clang, "--target=armv7a-linux-androideabi21", "-march=armv7-a", "-mthumb", "-Os", "-fPIC", "-shared",
@@ -107,7 +114,6 @@ def main():
          "-Wl,--hash-style=sysv", "-Wl,-z,norelro", "-Wl,--no-undefined", "-Wl,-soname,libashmemshim.so",
          "-Wl,--build-id=none", "-o", out_ashmem_kk, "ashmem.c", "-lc"], cwd=shim_dir)
     subprocess.run([strip, out_ashmem_kk])
-    shutil.copy2(out_ashmem_kk, os.path.join(gb_dir, "libashmemshim.so"))
 
     # 2. lightshal: lights.default.so
     lights_dir = os.path.join(repo_root, "native", "lightshal")
@@ -202,6 +208,7 @@ def main():
 
 def build_all_native(clang, strip):
     """Everything else under native/, in the order the pieces depend on each other."""
+    legacy = "--legacy" in sys.argv[1:]
     native = os.path.join(REPO, "native")
     tags = sorted((d for d in os.listdir(os.path.join(native, "guest64"))
                    if d.isdigit() and os.path.isdir(os.path.join(native, "guest64", d))), key=int)
@@ -214,11 +221,17 @@ def build_all_native(clang, strip):
         d = os.path.join(ASSETS, "n64-" + tag)
         return os.path.isdir(d) and any(f.startswith(prefix) for f in os.listdir(d))
 
-    # the pieces that always go to the same place: the guest shim, the HALs, the GL helpers
-    # (lightshal's armv7 module is already built by the core pass above)
-    for comp in ("guestshim", "sensorshal", "camerahal", "audiohal",
-                 "apwrap", "hostjni", "glbuf", "glroute", "glsplit", "gles1fix"):
-        sh_in(comp)
+    # only the kept armv7 shim (libaemushim/librecshim) and the host JNI library are shipped now;
+    # the rest of the 32-bit pieces are rebuilt only with --legacy
+    if legacy:
+        for comp in ("guestshim", "sensorshal", "camerahal", "audiohal",
+                     "apwrap", "hostjni", "glroute", "glsplit", "gles1fix"):
+            sh_in(comp)
+    else:
+        # gles1fix patches the arm64 SwiftShader GLESv1 in the n64-22/23 guest sets, so it stays
+        sh_in("guestshim", env_extra={"AEMU_CURRENT_ONLY": "1"})
+        sh_in("hostjni")
+        sh_in("gles1fix")
 
     # the arm64 engine: the static runner and the binder daemon per kernel
     for tag in tags:
@@ -231,7 +244,6 @@ def build_all_native(clang, strip):
 
     # the GLES bridge: the host renderer once, the guest driver into every kernel that carries an egl directory
     sh_in("glbridge", "build.sh", *[t for t in tags if has_asset(t, "system#lib64#egl#")])
-    sh_in("glbridge", "build32.sh")
 
     # camera: the legacy HAL up to 8.1, the camera3 HAL from 9.0 (29 also gets MIUI's vendor tag table)
     for tag in tags:
@@ -255,12 +267,8 @@ def build_all_native(clang, strip):
             sh_in("hwchal", "build.sh", tag)
             sh_in("powerhal", "build.sh", tag)
 
-    # the Java stubs (android.jar and d8 from the SDK) and the binder daemon of the 1.x translator
+    # the Java stubs (android.jar and d8 from the SDK)
     sh_in("gueststubs")
-    out = os.path.join(REPO, "app", "src", "main", "jniLibs", "arm64-v8a", "libsensesbinderd.so")
-    run([clang, "--target=aarch64-linux-android26", "-O2", "-D_GNU_SOURCE", "-Wall", "-Wno-unused-function",
-         "-o", out, os.path.join(native, "sensesbinderd", "sensesbinderd.c")], cwd=REPO, env=BUILD_ENV)
-    subprocess.run([strip, out], env=BUILD_ENV)
 
     print("=== Every component under native/ was rebuilt ===")
 

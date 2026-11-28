@@ -55,6 +55,8 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
                 File(root, "system/framework/arm64").isDirectory -> "arm64-v8a"
             else -> "armeabi-v7a"
         }
+        if (abi != "arm64-v8a") throw IOException(
+            "This build supports 64-bit ARM firmware only (image ABI: $abi)")
 
         // init.rc и его import’ы лежат в корне рамдиска
         val rcFiles = (root.listFiles()?.filter { it.isFile && it.name.endsWith(".rc") }?.sortedBy { if (it.name == "init.rc") 0 else 1 } ?: emptyList()) +
@@ -110,7 +112,6 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         val density = all["ro.sf.lcd_density"]?.toIntOrNull() ?: 240
         val engine = Engine.forApi(api)
         val settings = when {
-            engine == Engine.GB || api < 14 -> VmSettings(width = 480, height = 800, density = 240, fbHz = 60, touchHz = 60)
             // 540×960 — лучший баланс скорости и чёткости под эмуляцией; поменять можно в настройках
             density <= 160 -> VmSettings(width = 480, height = 800, density = 240)
             // a firmware made for a QHD panel (560 dpi and up) may have no layout that fits an hdpi screen: the Galaxy
@@ -123,7 +124,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
             else -> VmSettings(width = 540, height = 960, density = 240)
         }
 
-        writePropsTemplate(deflt, build, api, engine, rc.setprops)
+        writePropsTemplate(deflt, build, api, rc.setprops)
 
         return GuestImage(
             id = id,
@@ -341,7 +342,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
     }
 
     /** Шаблон области свойств: default.prop → build.prop → наши умолчания (ro.* — «первый побеждает»). */
-    private fun writePropsTemplate(deflt: Map<String, String>, build: Map<String, String>, api: Int, engine: Engine, rcProps: Map<String, String>) {
+    private fun writePropsTemplate(deflt: Map<String, String>, build: Map<String, String>, api: Int, rcProps: Map<String, String>) {
         val base = LinkedHashMap<String, String>()
         fun add(k: String, v: String) { if (!(k.startsWith("ro.") && base.containsKey(k))) base[k] = v }
         // то, что обычно выставляет init из командной строки ядра
@@ -357,7 +358,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         add("ro.factorytest", "0")
         add("ro.setupwizard.mode", "DISABLED")
         add("ro.kernel.android.checkjni", "0")
-        add("ro.opengles.version", if (engine == Engine.KK) "131072" else "131072")
+        add("ro.opengles.version", "131072")
         add("keyguard.no_require_sim", "1")
         add("ro.radio.noril", "false")
         add("dalvik.vm.stack-trace-file", "/data/anr/traces.txt")

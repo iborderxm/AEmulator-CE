@@ -24,7 +24,6 @@ class TreeFixer(
     private val log: (String) -> Unit,
 ) {
     private val root get() = paths.root
-    private val engine get() = img.engine
     private val kernel get() = Kernel64.forApi(img.api)
 
     // ---------------------------------------------------------------- однократно после импорта
@@ -96,30 +95,6 @@ class TreeFixer(
      * (a real /system is read-only), and the next boot died in system_server with "No original dex files found".
      * Taking the write bit away makes such writes fail harmlessly; ImageStore.wipe gives it back before deleting.
      */
-    private fun restorePixelflinger() {
-        val f = File(root, "system/lib/libpixelflinger.so")
-        if (!f.isFile) return
-        runCatching {
-            val asset = "engines/senses/libpixelflinger.so"
-            val len = EngineAssets.size(ctx, asset)
-            if (len <= 0) return@runCatching
-            if (f.length() == len) {
-                val same = runCatching {
-                    java.security.MessageDigest.getInstance("MD5").let { md ->
-                        val a = md.digest(f.readBytes())
-                        md.reset()
-                        val b = md.digest(EngineAssets.open(ctx, asset).use { it.readBytes() })
-                        a.contentEquals(b)
-                    }
-                }.getOrDefault(false)
-                if (same) return@runCatching
-            }
-            EngineAssets.open(ctx, asset).use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-            f.setReadable(true, false)
-            log("pixelflinger: restored original (was damaged by an earlier build)")
-        }
-    }
-
     private fun protectOat() {
         val sys = File(root, "system")
         var n = 0
@@ -136,14 +111,11 @@ class TreeFixer(
 
     fun fixup(owners: Boolean = true) {
         if (owners) seedOwners()
-        installEngineFiles()
-        restorePixelflinger()
+        installNative64()
         protectOat()
         fixThemeXml()
         parkWhetstone()
         parkQcomServices()
-        swapMtkAudioHal()
-        eglConfig(img.settings.gpu)
         makeDataDirs()
         miuiSdkFiles()
         makeUserZeroLink()
@@ -159,7 +131,7 @@ class TreeFixer(
         caCerts()
         audioPolicy()
         qtaguid()
-        if (engine == Engine.N64 && kernel.webView64) for (dir in listOf("product/app", "system/app", "system/product/app", "system_ext/app"))
+        if (kernel.webView64) for (dir in listOf("product/app", "system/app", "system/product/app", "system_ext/app"))
             File(root, dir).listFiles().orEmpty().filter { it.isDirectory && it.name.contains("webview", true) }
                 .flatMap { it.listFiles().orEmpty().filter { f -> f.isFile && f.name.endsWith(".apk") } }
                 .forEach { WebView64.prefer64(it, log) }
@@ -301,29 +273,6 @@ class TreeFixer(
         val af = File(root, "system/lib/libaudioflinger.so")
         af.isFile && String(af.readBytes(), Charsets.ISO_8859_1).contains("setFmVolume")
     }.getOrDefault(false)
-
-    /**
-     * MediaTek 4.x: libaudioflinger loads the primary HAL from /system/lib/libaudio.primary.default.so
-     * (AudioMTKHardware, which needs the MTK sound driver — silent here). Park it as libaudio.mtk.so and put
-     * our HAL there; it forwards the DcRemove filter AudioFlinger links from that library to the original.
-     */
-    private fun swapMtkAudioHal() {
-        if (engine != Engine.KK || img.api < 17) return
-        val lib = File(root, "system/lib/libaudio.primary.default.so")
-        val orig = File(root, "system/lib/libaudio.mtk.so")
-        if (!orig.isFile) {
-            if (!lib.isFile || !isMtkAudio(root)) return
-            if (!lib.renameTo(orig)) return
-        }
-        val asset = "engines/kk/audio.primary.mtk.so"
-        val size = runCatching { EngineAssets.size(ctx, asset) }.getOrDefault(-1L)
-        if (lib.isFile && lib.length() == size && sameContent(asset, lib)) return
-        runCatching {
-            EngineAssets.open(ctx, asset).use { i -> lib.outputStream().use { o -> i.copyTo(o) } }
-            lib.setReadable(true, false)
-            log("audio: MediaTek HAL replaced with the emulator HAL")
-        }.onFailure { log("audio: MediaTek HAL swap failed: ${it.message}") }
-    }
 
     /**
      * MIUI 8 reads system/media/theme/theme_compatibility.xml while zygote preloads classes. Some builds ship it with
@@ -479,48 +428,6 @@ class TreeFixer(
         // manifest that lists exactly them (a HAL that is listed but not running is waited for without end).
         // engines/n64-gl: SwiftShader, the same for every release.
         var copied = 0
-        // the GPU bridge for 32-bit programs (native/glroute): libEGL takes it before the software renderer, and it
-        // sends the toolkit's drawing on to that renderer; without the GPU option it is not there at all
-        kernel.gpuBridge32?.let { name ->
-            /*
-             * The gateway also has to accept 1.x, which has app_process and no app_process32.
-             *
-             * The condition used to be app_process32 alone, so every 1.x image skipped the whole
-             * block and left system/lib/egl empty. SurfaceFlinger then found no EGL driver and exited
-             * with code 255 before writing a single line to its log — measured on this ADP1 image:
-             * "surfaceflinger started / surfaceflinger exited, code 255", host-surfaceflinger.log
-             * containing nothing but the separator line. mediaserver died the same way, and
-             * system_server stopped at Starting Power Manager because the services it wanted were
-             * never published.
-             */
-            val hasGuestProcess = File(root, "system/bin/app_process32").isFile ||
-                File(root, "system/bin/app_process").isFile
-            val on = img.settings.gpu && hasGuestProcess
-            for ((asset, to) in listOf((if (kernel.gpuBridge32Open) "libGLES_aemu.so" else "libGLES_route.so") to name, "libGLES_split.so" to "libGLES_split.so", "libGLES.so" to "libGLES_bridge.so")) {
-                val f = File(root, "system/lib/egl/$to")
-                if (on) runCatching {
-                    val len = EngineAssets.size(ctx, "engines/kk/$asset")
-                    if (isLink(f) || !f.isFile || f.length() != len) {
-                        f.delete()
-                        EngineAssets.open(ctx, "engines/kk/$asset").use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-                        f.setReadable(true, false); f.setExecutable(true, false); copied++
-                    }
-                } else if (to != name || !isLink(f)) f.delete()
-            }
-            /*
-             * Say whether the bridge actually landed.
-             *
-             * The block above is wrapped in runCatching, so a failed copy is silent — and that is
-             * indistinguishable in the log from the condition never being true. Measured need: the
-             * 1.x image had an empty system/lib/egl, SurfaceFlinger exited with code 255 before
-             * printing anything, and there was no way to tell from the outside which of the two it
-             * was. This line names the decision and the result.
-             */
-            val eglDir = File(root, "system/lib/egl")
-            val placed = eglDir.listFiles()?.joinToString { it.name } ?: ""
-            log("gpu bridge: gpu=${img.settings.gpu} app_process=$hasGuestProcess on=$on " +
-                "copied=$copied egl=[$placed]")
-        }
         // 10+ over the 8.1 vendor side: the codec service there is 8.1's, and its minijail takes one @include in a
         // policy; the system image's policy has a second one (code coverage, empty in a release build), and the
         // service gives up on it. That line goes.
@@ -645,16 +552,6 @@ class TreeFixer(
             val link = File(f.parentFile, f.name.replace("_swiftshader.so", "_${kernel.eglName}.so"))
             if (!isLink(link)) { link.delete(); runCatching { Os.symlink(f.name, link.path) } }
         }
-        // 8.0's 32-bit libEGL looks for the "emulation" driver in system/lib/egl only, where the engine's 32-bit
-        // SwiftShader is not (it goes with the other EGL drivers to vendor/lib/egl): links there, under SwiftShader's
-        // own names too, by which its libEGL opens its GLES libraries
-        if (kernel.emulationDir != null) File(root, "vendor/lib/egl").listFiles().orEmpty().filter { it.name.endsWith("_swiftshader.so") }.forEach { f ->
-            for (n in listOf(f.name, f.name.replace("_swiftshader.so", "_emulation.so"))) {
-                val link = File(root, "system/lib/egl/$n")
-                link.parentFile?.mkdirs()
-                if (!isLink(link)) { link.delete(); runCatching { Os.symlink("../../../vendor/lib/egl/${f.name}", link.path) } }
-            }
-        }
         // A vendor libEGL that still reads egl.cfg (MediaTek on 5.x: "0 1 mtk") asks for the driver by the tag written
         // there, whatever is in the folder: the file names SwiftShader instead (a link under the vendor's tag would
         // load a second copy of each library on 5.x, and SwiftShader's EGL and GLES would not see each other).
@@ -738,30 +635,6 @@ class TreeFixer(
                 }
             }
         }
-        // mediaserver of a 6.0 arm64 firmware is a 32-bit program (it runs through qemu-arm): camera and sound
-        // reach the phone through the same 32-bit HALs as on the other engines
-        if (File(root, "system/bin/mediaserver").let { it.isFile && !isElf64(it) }) {
-            // Samsung's audio_format_t is 64 bits wide (5.1: "%lld not supported", 6.0: "%llx not valid"): its AudioFlinger takes a format from the HAL in two registers
-            val audioHal = if (kernel.wideAudioFormat && contains(File(root, "system/lib/libaudioflinger.so"), "HAL format %ll"))
-                "engines/kk/audio.primary.fmt64.so" else "engines/kk/audio.primary.aosp.so"
-            // a kernel may bring its own build of the 32-bit camera HAL (7.1: a newer module API for Camera.openLegacy)
-            val cameraHal = kernel.assets.reversed().map { "$it/system#lib#hw#camera.default.so" }
-                .firstOrNull { a -> runCatching { check(EngineAssets.exists(ctx, a)) }.isSuccess } ?: "engines/common/camera.default.so"
-            for ((asset, to) in listOf(cameraHal to "system/lib/hw/camera.default.so",
-                audioHal to "system/lib/hw/audio.primary.default.so")) {
-                val dst = File(root, to)
-                val size = runCatching { EngineAssets.size(ctx, asset) }.getOrDefault(-1L)
-                if (dst.isFile && size >= 0 && dst.length() == size && sameContent(asset, dst)) continue
-                runCatching {
-                    dst.parentFile?.mkdirs()
-                    val parked = File(root, "system/.aemu-parked/${to.replace('/', '#')}")
-                    parked.parentFile?.mkdirs()
-                    if (dst.isFile && !parked.exists()) dst.renameTo(parked)
-                    EngineAssets.open(ctx, asset).use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
-                    dst.setReadable(true, false); copied++
-                }.onFailure { log("$to: ${it.message}") }
-            }
-        }
         // the Java stubs (bluetooth manager, network, tool runner) are dex code: the same jar as for 32-bit guests
         runCatching {
             // (read whole: a jar is stored compressed in the package, and such an asset has no length to ask for)
@@ -773,9 +646,6 @@ class TreeFixer(
             }
         }.onFailure { log("aemu-stubs.jar: ${it.message}") }
         if (copied > 0) log("engine n64 files updated: $copied")
-        // qemu-arm (the firmware's 32-bit programs) asks for the lowest mappable address; the phone hides the real file
-        runCatching { File(root, "proc/sys/vm").mkdirs(); File(root, "proc/sys/vm/mmap_min_addr").writeText("65536") }
-        runCatching { File(root, "proc/.one/1").mkdirs(); File(root, "proc/.task1").mkdirs(); File(root, "proc/.task1/none").writeText("") }     // what a 32-bit program sees as /proc/self/task
         // the vendor's HALs drive hardware this phone does not have (ION, MDP, the SoC's audio DSP): with them
         // aside, the loader falls back to the *.default ones
         var parked = 0
@@ -845,273 +715,12 @@ class TreeFixer(
             File(egl32, "libGLES_android.so.sw").let { sw ->
                 if (sw.isFile) { File(egl32, "libGLES_android.so").delete(); sw.renameTo(File(egl32, "libGLES_android.so")) }
             }
-            val bridge32 = img.settings.gpu && kernel.gpuBridge32 != null
-            if (File(egl32, "libGLES_android.so").isFile && !bridge32) {
-                for (n in listOf("libGLES_aemu.so", "libGLES_bridge.so", "libEGL_aemu.so", "libGLESv1_CM_aemu.so", "libGLESv2_aemu.so", "libGLES.so"))
-                    File(egl32, n).let { if (isLink(it)) Os.remove(it.absolutePath) else it.delete() }
-                // a kernel that ships SwiftShader for 32-bit programs too: libEGL takes libGLES.so before anything
-                // else in the directory, so the software renderer does not get that name
-                if (!File(egl32, "libGLESv2_swiftshader.so").isFile) runCatching { Os.symlink("libGLES_android.so", File(egl32, "libGLES.so").path) }
-            }
         }
         if (parked > 0) log("vendor HALs set aside: $parked")
     }
 
     private val VENDOR_HALS = setOf("gralloc", "hwcomposer", "copybit", "lights", "sensors", "audio", "power", "memtrack",
         "camera", "gps", "fingerprint", "gxfingerprint", "consumerir", "bluetooth", "nfc", "vibrator", "keystore", "gatekeeper")
-
-    private fun installEngineFiles() {
-        val copies = when (engine) {
-            Engine.KK -> listOf(
-                "libashmemshim.so" to "system/lib/libashmemshim.so",
-                "libGLES.so" to "system/lib/egl/libGLES_bridge.so",
-                "audio.primary.default.so" to "system/lib/hw/audio.primary.default.so",
-                "gralloc.default.so" to "system/lib/hw/gralloc.default.so",
-                "aemu-stubs.jar" to "system/framework/aemu-stubs.jar",
-            )
-            Engine.GB -> listOf(
-                "libashmemshim.so" to "system/lib/libashmemshim.so",
-                "libGLES_dhd.so" to "system/lib/egl/libGLES_dhd.so",
-                "gralloc.default.so" to "system/lib/hw/gralloc.default.so",
-            )
-            Engine.N64 -> return installNative64()
-        }
-        File(root, "system/bin/fbpaint").delete()
-        // a static network debugging tool shipped by older versions; nothing runs it
-        File(root, "system/bin/netprobe").delete()
-        // Widevine L3 aborts on its first session under the translator (6.0: right after "Could not read
-        // /data/mediadrm/IDM0/ay64.dat"); up to 6.0 it lives in mediaserver, which takes camera and audio down with it.
-        // Without the plugin MediaDrm says Widevine is not supported and players fall back to clear content.
-        if (engine == Engine.KK) for (d in listOf("system/vendor/lib/mediadrm", "vendor/lib/mediadrm")) {
-            val wv = File(root, "$d/libwvdrmengine.so")
-            if (wv.isFile && !isLink(wv)) {
-                val parked = File(root, "system/.aemu-parked/${d.replace('/', '#')}#libwvdrmengine.so")
-                parked.parentFile?.mkdirs(); parked.delete()
-                if (wv.renameTo(parked)) log("Widevine plugin set aside (aborts under the translator)")
-            }
-        }
-        // образы, подготовленные старой версией: вернуть родной gralloc.default из «парковки»
-        val parkedGralloc = File(root, "system/.aemu-parked/system#lib#hw#gralloc.default.so")
-        if (parkedGralloc.isFile) {
-            val g = File(root, "system/lib/hw/gralloc.default.so")
-            g.delete(); parkedGralloc.renameTo(g)
-        }
-        // gralloc.default, который выделяет память через ION (MediaTek и др.), без ядра не работает:
-        // устройство выделения получается пустым и SurfaceFlinger падает — ставим gralloc движка
-        val romGralloc = File(root, "system/lib/hw/gralloc.default.so")
-        if (engine == Engine.KK && romGralloc.isFile && romGralloc.length() < 2_000_000) {
-            val text = runCatching { String(romGralloc.readBytes(), Charsets.ISO_8859_1) }.getOrDefault("")
-            if (text.contains("libion.so") || text.contains("ion_alloc")) {
-                val parked = File(root, "system/.aemu-parked/system#lib#hw#gralloc.default.so.ion")
-                parked.parentFile?.mkdirs()
-                if (romGralloc.renameTo(parked)) log("firmware gralloc uses ION, replaced with engine gralloc")
-            }
-        }
-        var copied = 0
-        // 7.0+ libEGL on a qemu kernel (qemu.gles=1) only tries the "emulation" driver name
-        val nougat = if (img.api >= 24 && copies.any { it.second == "system/lib/egl/libGLES_bridge.so" })
-            listOf("libGLES_split.so" to "system/lib/egl/libGLES_emulation.so") else emptyList()
-        // 7.0+ without the GPU bridge: libEGL would still find the bridge by scanning egl/, so it is not there at all
-        val noBridge = img.api >= 24 && !img.settings.gpu
-        if (noBridge) {
-            for (n in listOf("libGLES_bridge.so", "libGLES_emulation.so")) File(root, "system/lib/egl/$n").delete()
-            // a scan skips libGLES_android.so; in "vendor software renderer" mode (qemu.gles=2) libEGL asks for
-            // libGLES_swiftshader.so, which here is the stock software renderer
-            val sw = File(root, "system/lib/egl/libGLES_swiftshader.so")
-            if (!sw.exists() && !isLink(sw) && File(root, "system/lib/egl/libGLES_android.so").isFile)
-                runCatching { Os.symlink("libGLES_android.so", sw.path) }
-        }
-        for ((from, to) in (copies + nougat).filter { !noBridge || !it.second.startsWith("system/lib/egl/libGLES_") } +
-            listOf("@libaemushim.so" to "system/lib/libaemushim.so", "@lights.default.so" to "system/lib/hw/lights.default.so",
-                "@sensors.default.so" to "system/lib/hw/sensors.default.so",
-                "@camera.default.so" to "system/lib/hw/camera.default.so")) {
-            val dst = File(root, to)
-            // gralloc движка — только если в прошивке своего нет
-            if (from == "gralloc.default.so" && dst.isFile) continue
-            // «@» — общий для всех движков файл
-            // звуковой HAL стенда разложен под AudioFlinger HTC; остальным 4.2+ — вариант с раскладкой AOSP.
-            // У Samsung свой audio_stream_out (лишние слоты) — с ним AOSP-вариант роняет mediaserver,
-            // поэтому там остаётся исходный: выход не открывается, система работает без звука.
-            // Samsung 4.3 AudioFlinger uses the KitKat slots (verified on I9300 XXUGNJ2: init_check 0x44,
-            // open_output_stream 0x6c, stream write 0x40), so only 4.1–4.2 TouchWiz keeps the stand HAL
-            val samsung = img.skin.contains("TouchWiz", true) || img.skin.contains("Samsung", true)
-            val htcLike = img.skin.contains("HTC", true)
-            val name = when {
-                from != "audio.primary.default.so" || htcLike -> from
-                // 4.0 has its own audio_hw_device layout; Qualcomm CAF builds add set_fm_volume/open_output_session
-                img.api in 14..15 -> if (qcomAudioFlinger()) "audio.primary.ics-qcom.so" else "audio.primary.ics.so"
-                img.api == 16 -> "audio.primary.v1.so"
-                img.api >= 17 -> "audio.primary.aosp.so"
-                else -> from
-            }
-            val asset = if (name.startsWith("@")) "engines/common/${name.drop(1)}" else "engines/${engine.id}/$name"
-            val size = runCatching { EngineAssets.size(ctx, asset) }.getOrDefault(-1L)
-            // одинаковый размер ещё не значит тот же файл (правки движка на месте, варианты HAL) — сверяем CRC
-            if (dst.isFile && size >= 0 && dst.length() == size && sameContent(asset, dst)) continue
-            runCatching {
-                dst.parentFile?.mkdirs()
-                if (isLink(dst)) Os.remove(dst.absolutePath)
-                EngineAssets.open(ctx, asset).use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
-                dst.setReadable(true, false)
-                dst.setExecutable(true, false)
-                copied++
-            }.onFailure { log("${from.removePrefix("@")} missing from engine set: ${it.message}") }
-        }
-        // Replicate camera.default.so into vendor/lib/hw and 64-bit libraries for modern cameraserver and apps
-        val cam32 = File(root, "system/lib/hw/camera.default.so")
-        val vcam32 = File(root, "vendor/lib/hw/camera.default.so")
-        if (cam32.isFile && File(root, "vendor/lib/hw").isDirectory && (!vcam32.exists() || vcam32.length() != cam32.length())) {
-            runCatching { cam32.copyTo(vcam32, overwrite = true) }
-        }
-        if (File(root, "system/lib64").isDirectory) {
-            val cam64 = File(root, "system/lib64/hw/camera.default.so")
-            val vcam64 = File(root, "vendor/lib64/hw/camera.default.so")
-            runCatching {
-                // a kernel of the native engine may bring its own build of the HAL
-                val asset64 = (if (engine == Engine.N64) kernel.assets.reversed() else emptyList()).map { "$it/system#lib64#hw#camera.default.so" }
-                    .firstOrNull { a -> runCatching { check(EngineAssets.exists(ctx, a)) }.isSuccess } ?: "engines/common/camera.default64.so"
-                val size64 = EngineAssets.size(ctx, asset64)
-                if (!cam64.exists() || cam64.length() != size64) {
-                    cam64.parentFile?.mkdirs()
-                    EngineAssets.open(ctx, asset64).use { i -> cam64.outputStream().use { o -> i.copyTo(o) } }
-                    cam64.setReadable(true, false)
-                }
-                if (File(root, "vendor/lib64/hw").isDirectory && (!vcam64.exists() || vcam64.length() != cam64.length())) {
-                    cam64.copyTo(vcam64, overwrite = true)
-                }
-            }
-        }
-        linkerLibRange()
-        // вендорские драйверы RenderScript (Adreno, Mali…) лезут в GPU; без них libRS берёт процессорный
-        for (dir in listOf("system/lib", "vendor/lib", "system/vendor/lib")) {
-            File(root, dir).listFiles()?.filter { it.name.startsWith("libRSDriver_") }?.forEach { f ->
-                val parked = File(root, "system/.aemu-parked/${f.relativeTo(root).path.replace('/', '#')}")
-                parked.parentFile?.mkdirs()
-                if (f.renameTo(parked)) log("RenderScript: removed vendor driver ${f.name}")
-            }
-        }
-        // netfilter в эмуляторе нет: iptables всегда падает, а netd 4.x (Samsung) считает это фатальным
-        // для NetworkManagementService/ConnectivityService — ставим пустую программу, родную прячем
-        val trueSize = runCatching { EngineAssets.size(ctx, "engines/common/aemu_true.so") }.getOrDefault(-1L)
-        // MIUI: invoke-as runs FirewallService's iptables loop as root; under qemu that shell never sees its
-        // children exit, so ConnectivityService (and the whole boot) hangs in CommandLineUtils.waitFor
-        val fakes = listOf("bin/iptables", "bin/ip6tables") + if (img.skin.contains("MIUI", true)) listOf("xbin/invoke-as") else emptyList()
-        for (rel in fakes) {
-            val n = rel.substringAfter('/')
-            val f = File(root, "system/$rel")
-            if (!f.exists() && !isLink(f) || trueSize < 0 || (!isLink(f) && f.length() == trueSize)) continue
-            runCatching {
-                val parked = File(root, "system/.aemu-parked/system#${rel.replace('/', '#')}")
-                parked.parentFile?.mkdirs()
-                if (isLink(f)) Os.remove(f.absolutePath) else if (!parked.exists()) f.renameTo(parked) else f.delete()
-                EngineAssets.open(ctx, "engines/common/aemu_true.so").use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-                f.setReadable(true, false); f.setExecutable(true, false)
-                copied++
-            }.onFailure { log("$n not replaced: ${it.message}") }
-        }
-        // камера 2.3: заглушка вместо вендорской libcamera.so, которая лезет в /dev/msm_camera
-        val cam = File(root, "system/lib/libcamera.so")
-        val stamp = File(root, "system/lib/libcamera.so.aemu")
-        val parkedCam = File(root, "system/.aemu-parked/system#lib#libcamera.so")
-        val htc = img.skin.contains("HTC", true)
-        // заглушка собрана под интерфейс камеры HTC — у других производителей оставляем родную
-        if (!htc && stamp.isFile && parkedCam.isFile) { cam.delete(); parkedCam.renameTo(cam); stamp.delete() }
-        if (engine == Engine.GB && htc) {
-            if (cam.isFile && !stamp.isFile) {
-                runCatching {
-                    File(root, "system/.aemu-parked").mkdirs()
-                    cam.copyTo(File(root, "system/.aemu-parked/system#lib#libcamera.so"), overwrite = true)
-                    EngineAssets.open(ctx, "engines/gb/libcamera.so").use { i -> cam.outputStream().use { o -> i.copyTo(o) } }
-                    stamp.writeText("1")
-                }
-            }
-        }
-        // 2.3, Qualcomm: the camera HAL needs the modem (ONCRPC) and quits mediaserver without it — a HAL with no cameras
-        if (img.api <= 10 && !htc && cam.isFile && !parkedCam.exists() && cam.length() > 4096) {
-            val text = runCatching { String(cam.readBytes(), Charsets.ISO_8859_1) }.getOrDefault("")
-            if (listOf("libcald", "liboemcamera", "oncrpc").any { text.contains(it) }) runCatching {
-                File(root, "system/.aemu-parked").mkdirs()
-                cam.copyTo(parkedCam, overwrite = true)
-                EngineAssets.open(ctx, "engines/common/libcamera.none.so").use { i -> cam.outputStream().use { o -> i.copyTo(o) } }
-                log("camera: the firmware's 2.3 HAL needs the modem, replaced with an empty one (stock kept)")
-                copied++
-            }
-        }
-        if (copied > 0) log("engine ${engine.id} files updated: $copied")
-    }
-
-    /**
-     * The 2.x linker gives libraries that are not prelinked addresses from a fixed range of its own. AOSP's is
-     * 0x80000000 - 0x90000000; Sony's 2.3 (Xperia 2011) uses 0x40000000 - 0x50000000, which is exactly where the
-     * stand's qemu keeps the guest stack and its own mappings: nothing fits ("cannot map library
-     * 'libashmemshim.so'. no vspace available", every service exits with 255). The range is a constant in the
-     * linker — base, size, 1 MB step — and is moved to 0x90000000, which Sony's prelink map leaves free.
-     */
-    private fun linkerLibRange() {
-        if (img.api > 10) return
-        val f = File(root, "system/bin/linker")
-        if (!f.isFile || f.length() > 4_000_000) return
-        runCatching {
-            val d = f.readBytes()
-            val b = java.nio.ByteBuffer.wrap(d).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-            var off = 0
-            while (off + 12 <= d.size) {
-                if (b.getInt(off) == 0x40000000 && b.getInt(off + 4) == 0x10000000 && b.getInt(off + 8) == 0x100000) {
-                    b.putInt(off, 0x90000000.toInt())
-                    f.writeBytes(d)
-                    log("linker: range for non-prelinked libraries moved from 0x40000000 to 0x90000000")
-                    break
-                }
-                off += 4
-            }
-        }
-    }
-
-    /** Направляет загрузчик EGL прошивки на GL-мост (или на программный растеризатор). */
-    private fun eglConfig(gpu: Boolean) {
-        val dir = File(root, "system/lib/egl").apply { mkdirs() }
-        val cfg = File(dir, "egl.cfg")
-        val cfgRom = File(dir, "egl.cfg.rom")
-        if (!cfgRom.isFile && cfg.isFile) cfg.copyTo(cfgRom, overwrite = true)
-        when (engine) {
-            Engine.N64 -> {}
-            Engine.GB -> cfg.writeText(if (gpu) "0 0 dhd\n" else "0 0 android\n")
-            Engine.KK -> {
-                // сам мост лежит как libGLES_bridge.so; все имена, которые ищут загрузчики EGL (libGLES.so у 4.4,
-                // libGLES_<тег>.so по egl.cfg, раздельные libEGL_/libGLESv*_), занимает переходник libGLES_split:
-                // он чинит загрузку текстур, сводит раздельные библиотеки в один мост и даёт SurfaceFlinger ES2
-                val bridge = File(dir, "libGLES_bridge.so")
-                val sw = File(dir, "libGLES_android.so")
-                val swOff = File(dir, "libGLES_android.so.sw")
-                val names = listOf("libGLES.so", "libGLES_aemu.so", "libGLES_android.so", "libEGL_aemu.so", "libGLESv1_CM_aemu.so", "libGLESv2_aemu.so")
-                if (gpu && bridge.isFile) {
-                    if (!swOff.isFile && sw.isFile && sw.length() != splitSize() && sw.length() != assetSize(OPEN_GL)) sw.renameTo(swOff)
-                    // test switch: a file "glopen" in the image's directory puts the open bridge (native/glbridge,
-                    // armv7) on those names; it stands in front of the shim, which keeps the compositor and hwui
-                    val open = openGl32()
-                    val asset = if (open) OPEN_GL else "engines/kk/libGLES_split.so"
-                    val all = names + (if (img.api >= 24) listOf("libGLES_emulation.so") else emptyList())
-                    runCatching {
-                        for (n in all) installAsset(asset, File(dir, n))
-                        val shim = File(dir, "libGLES_split.so")
-                        if (open) installAsset("engines/kk/libGLES_split.so", shim) else shim.delete()
-                    }.onFailure { log("GL: shim failed to install: ${it.message}") }
-                    if (open) log("GL: open bridge in front of the 4.4 engine's one (glopen)")
-                    // часть загрузчиков (Samsung 4.3) берут последнюю строку, остальные — строку с impl=1
-                    cfg.writeText("0 0 android\n0 1 aemu\n")
-                } else {
-                    // программная отрисовка: убираем все наши имена, иначе загрузчик 4.4 всё равно найдёт libGLES.so
-                    for (n in names) if (n != "libGLES_android.so") File(dir, n).delete()
-                    if (swOff.isFile) { sw.delete(); swOff.renameTo(sw) }
-                    cfg.writeText("0 0 android\n")
-                }
-            }
-        }
-    }
-
-    private fun isElf64(f: File): Boolean = runCatching {
-        f.inputStream().use { i -> val b = ByteArray(5); i.read(b) == 5 && b[4] == 2.toByte() }
-    }.getOrDefault(false)
 
     private fun sameContent(asset: String, f: File): Boolean = runCatching {
         fun crc(i: java.io.InputStream): Long {
@@ -1151,13 +760,13 @@ class TreeFixer(
         for ((n, text) in files) File(d, n).apply { writeText(text); setReadable(true, false) }
         // the native arm64 engine shows the image's own /proc files to the guest: the same empty tables in place,
         // with the control file whose presence is what "the kernel does traffic accounting" means to the framework
-        if (engine == Engine.N64 && kernel.trafficAccounting) {
+        if (kernel.trafficAccounting) {
             val p = File(root, "proc/net/xt_qtaguid").apply { mkdirs() }
             for ((n, text) in files + ("ctrl" to "")) File(p, n).writeText(text)
             File(root, "proc/net/xt_quota").mkdirs()           // netd writes its data-usage alert threshold here
             File(root, "proc/net/xt_quota/globalAlert").writeText("")
         }
-        if (engine == Engine.N64) for ((n, text) in kernel.procFiles) File(root, "proc/$n").let {
+        for ((n, text) in kernel.procFiles) File(root, "proc/$n").let {
             it.parentFile?.mkdirs()
             if (n.endsWith(".gz")) {            // (the kernel's configuration: the text, gzipped as the kernel gives it)
                 val gz = java.io.ByteArrayOutputStream().also { o -> java.util.zip.GZIPOutputStream(o).use { z -> z.write(text.toByteArray()) } }.toByteArray()
@@ -1165,19 +774,6 @@ class TreeFixer(
             } else if (!it.isFile || it.readText() != text) it.writeText(text)
         }
     }
-
-    private fun assetSize(a: String): Long = runCatching { EngineAssets.size(ctx, a) }.getOrDefault(-1L)
-    private fun installAsset(a: String, f: File) {
-        if (f.isFile && !isLink(f) && f.length() == assetSize(a)) return
-        f.delete()
-        EngineAssets.open(ctx, a).use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-        f.setReadable(true, false); f.setExecutable(true, false)
-    }
-    /** the open GLES bridge for the 32-bit engine is asked for (file "glopen" in the image's directory) */
-    private fun openGl32(): Boolean = engine == Engine.KK && File(paths.dir, "glopen").isFile &&
-        assetSize(OPEN_GL) > 0
-
-    private fun splitSize(): Long = runCatching { EngineAssets.size(ctx, "engines/kk/libGLES_split.so") }.getOrDefault(-1L)
 
     private fun makeDataDirs() {
         var made = 0
@@ -1233,7 +829,7 @@ class TreeFixer(
         File(root, "dev/socket").mkdirs()
         File(root, "dev/graphics").mkdirs()
         // a directory in the file's place: open() fails with EISDIR whatever the flags
-        if (engine == Engine.N64 && kernel.noQemuPipe) File(root, "dev/qemu_pipe").let { if (!it.isDirectory) { it.delete(); it.mkdirs() } }
+        if (kernel.noQemuPipe) File(root, "dev/qemu_pipe").let { if (!it.isDirectory) { it.delete(); it.mkdirs() } }
         AudioOut(paths, log).makeFifo()
         File(root, "dev/binder").takeIf { it.isDirectory }?.let { wipe(it) }
         File(root, "dev/hwbinder").takeIf { it.isDirectory }?.let { wipe(it) }
@@ -1367,7 +963,7 @@ class TreeFixer(
     private fun rootLinks() {
         for (n in listOf("product", "system_ext")) {
             val link = File(root, n)
-            if (engine == Engine.N64 && kernel.partitionsAtRoot) {
+            if (kernel.partitionsAtRoot) {
                 val inSystem = File(root, "system/$n")
                 if (isLink(inSystem) || !inSystem.isDirectory) continue
                 if (isLink(link) || link.isDirectory && link.list().isNullOrEmpty()) link.delete()
@@ -1391,7 +987,7 @@ class TreeFixer(
      * An object built for libbpf (*.bpf, 16+) has its maps in ".maps", described in BTF: see [btfMapNotes].
      */
     private fun bpfMapNotes() {
-        if (engine != Engine.N64 || !kernel.bpfMapNotes) return
+        if (!kernel.bpfMapNotes) return
         val dir = File(root, "dev/.aemu-bpf")
         if (dir.isDirectory) return
         val tmp = File(root, "dev/.aemu-bpf.tmp").apply { deleteRecursively(); mkdirs() }
@@ -1462,7 +1058,7 @@ class TreeFixer(
 
     /** The kernel policy version the framework compatibility matrices ask for becomes 0 (Kernel64.kernelPolicyUnread). */
     private fun kernelPolicyUnread() {
-        if (engine != Engine.N64 || !kernel.kernelPolicyUnread) return
+        if (!kernel.kernelPolicyUnread) return
         val asked = Regex("<kernel-sepolicy-version>\\s*[1-9][0-9]*\\s*</kernel-sepolicy-version>")
         for (part in listOf("system", "system_ext", "product")) {
             for (f in File(root, "$part/etc/vintf").listFiles() ?: continue) {
@@ -1481,7 +1077,7 @@ class TreeFixer(
      * and from each module's etc. A container is a partition or a module, by name.
      */
     private fun aconfigStorage() {
-        if (engine != Engine.N64 || !kernel.aconfigStorage) return
+        if (!kernel.aconfigStorage) return
         val maps = File(root, "metadata/aconfig/maps").apply { mkdirs() }
         val boot = File(root, "metadata/aconfig/boot").apply { mkdirs() }
         val sources = listOf("system", "system_ext", "product", "vendor").map { it to File(root, "$it/etc/aconfig") } +
@@ -1608,7 +1204,7 @@ class TreeFixer(
         // core, and its only pool thread waited for the tasks it had queued behind itself)
         for (n in 0 until cpus) File(cpu, "cpu$n/online").let { if (!it.isFile) { it.parentFile?.mkdirs(); it.writeText("1\n") } }
         File(root, "sys/class/net/lo").mkdirs()
-        if (engine == Engine.N64 && kernel.cgroup2Root) {
+        if (kernel.cgroup2Root) {
             File(root, "sys/fs/cgroup").mkdirs()
             for (d in kernel.cgroupUidParents) File(root, "sys/fs/cgroup/$d").mkdirs()
             // libprocessgroup's file: version 1, one controller {version 2, mounted, name[16], path[32]}
@@ -1625,11 +1221,11 @@ class TreeFixer(
         }
         // owner the connectivity module expects on clatd's directory (the runner answers its stat with it):
         // clat from the 2025 module on, root before
-        if (engine == Engine.N64) {
+        run {
             val v = apexVersion(File(root, "apex/com.android.tethering/apex_manifest.pb"))
             File(root, "dev").mkdirs(); File(root, "dev/.aemu-clat-uid").writeText(if (v >= 360000000L) "1029" else "0")
         }
-        if (engine == Engine.N64) for ((n, text) in kernel.sysFiles) File(root, "sys/$n").let {
+        for ((n, text) in kernel.sysFiles) File(root, "sys/$n").let {
             if (!it.exists()) { it.parentFile?.mkdirs(); it.writeText(text) }
         }
         val base = File(root, "sys/class/power_supply")
@@ -1836,7 +1432,7 @@ class TreeFixer(
         // (deep buffer, offload, voice ports) makes the policy ask the engine's HAL for streams it cannot open, and
         // audioserver dies on the first sound. The same single output goes to vendor/etc, read before system/etc.
         val xml = File(root, "vendor/etc/audio_policy_configuration.xml")
-        if (img.engine == Engine.N64 && kernel.audioPolicyXml && File(root, "system/etc/audio_policy_configuration.xml").isFile && File(root, "vendor/etc").isDirectory) runCatching {
+        if (kernel.audioPolicyXml && File(root, "system/etc/audio_policy_configuration.xml").isFile && File(root, "vendor/etc").isDirectory) runCatching {
             val own = File(root, "system/.aemu-parked/vendor#etc#audio_policy_configuration.xml")
             if (xml.isFile && !own.exists() && !xml.readText().contains("AEmulatorCE")) { own.parentFile?.mkdirs(); xml.renameTo(own) }
             val text = """
@@ -1875,21 +1471,12 @@ class TreeFixer(
                 |""".trimMargin()
             if (xml.takeIf { it.isFile }?.readText() != text) { xml.writeText(text); xml.setReadable(true, false) }
         }.onFailure { log("audio: failed to write audio_policy_configuration.xml: ${it.message}") }
-        // AudioFlinger reads vendor/etc/audio_effects.conf before the system one. A vendor's list adds effects for its own
-        // amplifier and DSP (Motorola's speaker protection crashed 7.1's audioserver on a null calibration, so AudioFlinger
-        // was never published); the engine's HAL is a plain speaker, so the system's AOSP effects are used instead.
-        val fx = File(root, "vendor/etc/audio_effects.conf")
-        if (img.engine != Engine.N64 && fx.isFile && File(root, "system/etc/audio_effects.conf").isFile) runCatching {
-            val own = File(root, "system/.aemu-parked/vendor#etc#audio_effects.conf")
-            own.parentFile?.mkdirs()
-            if (fx.renameTo(own)) log("audio: vendor audio_effects.conf parked, AOSP effects used")
-        }
     }
 
     /** Кадровый буфер — обычный файл, qemu отвечает на ioctl FBIOGET_* от гостя. */
     private fun makeFb() {
         val s = img.settings
-        val (w, h) = if (engine == Engine.GB) 480 to 800 else s.width to s.height
+        val (w, h) = s.width to s.height
         // двойная буферизация: гость листает страницы через FBIOPAN_DISPLAY
         // qemu reports smem_len = two 32-bit pages (TWRP draws BGRA_8888); mmap past the file end would SIGBUS
         val need = w.toLong() * h * 4 * 2
@@ -2182,7 +1769,6 @@ class TreeFixer(
     private fun wipe(f: File) = ImageStore.wipe(f)
 
     companion object {
-        private const val OPEN_GL = "engines/kk/libGLES_aemu.so"
         /** Мастера первого запуска: Samsung, Google, AOSP, MIUI, HTC, Sony */
         val SETUP_WIZARDS = listOf(
             "com.sec.android.app.SecSetupWizard", "com.google.android.setupwizard", "com.android.provision",

@@ -314,18 +314,6 @@ AlertDialog(
         )
     }
     if (help) HelpDialog(onDismiss = { help = false })
-    // a 32-bit firmware was just imported: the phone may run it natively (AArch32 EL0) or through the translator.
-    // The translator is the safer default the importer set; this asks once, right after the import.
-    val done32 = imp.done?.takeIf { !it.abi.startsWith("arm64") && app.aemu.core.CpuInfo.hasAArch32 }
-    if (done32 != null) ExecutionChoiceDialog(
-        name = done32.name,
-        version = done32.displayVersion,
-        onDismiss = { model.dismissImport() },
-        onNative = {
-            model.applyExecution(done32, native = true)
-        },
-        onTranslator = { model.dismissImport() },
-    )
     if (library) LibrarySheet(images.filter { it.baseId.isEmpty() }, onDismiss = { library = false },
         onImportFile = { library = false; pick.launch(arrayOf("*/*")) },
         onImportFolder = { f -> library = false; model.import(android.net.Uri.fromFile(f)) },
@@ -358,14 +346,13 @@ private fun ContainerDialog(
     var copy by remember { mutableStateOf(false) }
     var preset by remember { mutableStateOf(1) } // 0: Perf, 1: Balanced, 2: Lite
     var settings by remember(from) { mutableStateOf(from.settings) }
-    val has32 = app.aemu.core.CpuInfo.hasAArch32 && from.api >= 14
 
     fun applyPreset(p: Int) {
         preset = p
         settings = when (p) {
-            0 -> settings.copy(gpu = true, hwui = true, jit = true, lowRam = false, native32 = has32 && from.api >= 14)
-            1 -> settings.copy(gpu = true, hwui = true, jit = true, lowRam = false, native32 = false)
-            else -> settings.copy(gpu = false, hwui = false, jit = true, lowRam = true, width = 480, height = 800, native32 = false)
+            0 -> settings.copy(gpu = true, hwui = true, jit = true, lowRam = false)
+            1 -> settings.copy(gpu = true, hwui = true, jit = true, lowRam = false)
+            else -> settings.copy(gpu = false, hwui = false, jit = true, lowRam = true, width = 480, height = 800)
         }
     }
 
@@ -456,21 +443,6 @@ private fun ContainerDialog(
                 ) {
                     Checkbox(copy, { copy = it })
                     Text(stringResource(R.string.container_copy_data), style = MaterialTheme.typography.bodyMedium)
-                }
-
-                if (has32) {
-                    Row(
-                        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable {
-                            settings = settings.copy(native32 = !settings.native32)
-                        },
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(settings.native32, { settings = settings.copy(native32 = it) })
-                        Column(Modifier.weight(1f)) {
-                            Text(stringResource(R.string.vs_native32), style = MaterialTheme.typography.bodyMedium)
-                            Text(stringResource(R.string.vs_native32_sub), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
                 }
 
                 Text(
@@ -588,38 +560,5 @@ private fun HelpDialog(onDismiss: () -> Unit) {
 }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.ok)) } },
-    )
-}
-@Composable
-private fun ExecutionChoiceDialog(name: String, version: String, onDismiss: () -> Unit, onNative: () -> Unit, onTranslator: () -> Unit) {
-    // A 32-bit firmware can run two ways on a phone that still has AArch32: native execution, which is much faster
-    // but leaves the guest face to face with the host kernel (a few firmwares call interfaces the kernel refuses),
-    // and the translator, which is slower but rounds those calls off. The importer set the translator; this lets the
-    // user decide with one tap, right after the import.
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.exec_choice_title)) },
-        text = {
-            Column {
-                Text(stringResource(R.string.exec_choice_text, name, version), style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.height(14.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onNative, modifier = Modifier.weight(1f)) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(stringResource(R.string.exec_choice_native), style = MaterialTheme.typography.titleSmall)
-                            Text(stringResource(R.string.exec_choice_native_sub), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                    OutlinedButton(onClick = onTranslator, modifier = Modifier.weight(1f)) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(stringResource(R.string.exec_choice_translator), style = MaterialTheme.typography.titleSmall)
-                            Text(stringResource(R.string.exec_choice_translator_sub), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.exec_choice_ask_later)) } },
     )
 }

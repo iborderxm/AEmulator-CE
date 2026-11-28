@@ -19,7 +19,7 @@
 
 文件系统：ext4、EROFS（含多设备）、YAFFS2、FAT/RFS、sparse。
 
-系统版本覆盖 Android 2.x 到 17。
+仅支持 arm64-v8a（64 位 ARM）固件；32 位固件、32 位应用和 32 位 recovery 均不受支持。
 
 ## 安装
 
@@ -62,4 +62,4 @@ GPL-3.0，与原项目一致。见 [LICENSE](LICENSE)。
 原始项目：[uxazu/AEmulator](https://github.com/uxazu/AEmulator)
 更早的源头：[SENSES](https://github.com/Istratii-tech/SENSES)
 
-1.x–2.2（API ≤ 9）固件的翻译器来自 SENSES 源码构建：QEMU 8.2.4 + 全部 101 个补丁，含 READ_IMPLIES_EXEC（无 PT_GNU_STACK 的老程序可读即可执行）与 SMC 检测修复。本仓库携带其 NOTICE、COPYING、构建记录和 sha256，见 docs/thirdparty/senses/。其余版本（API ≥ 10）沿用上游 libqemu_kk.so。
+早期版本中，1.x–2.2（API ≤ 9）固件的翻译器来自 SENSES 源码构建：QEMU 8.2.4 + 全部 101 个补丁。这些 32 位翻译器已不再随应用分发；相关第三方说明与构建记录仍保留在 docs/thirdparty/senses/。

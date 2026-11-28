@@ -4,10 +4,6 @@ import android.content.Context
 import android.os.Process as AProcess
 import android.os.SystemClock
 import android.view.Surface
-import dev.lk.dhd.BinderSlot
-import dev.lk.dhd.GlSlot
-import dev.lk.dhd.Slot
-import dev.lk.m7sense.GlBridge
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
@@ -71,7 +67,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
     @Volatile var lastFailure: String? = null
     @Volatile var lastReasons: List<String> = emptyList()
     @Volatile var surface: Surface? = null
-        set(v) { field = v; if (engine == Engine.KK) GlBridge.surface(v) else if (engine == Engine.N64 && kernel.gpuBridge64) GlHost.surface(v) }
+        set(v) { field = v; if (kernel.gpuBridge64) GlHost.surface(v) }
 
     private val lines = CopyOnWriteArrayList<String>()
     private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
@@ -83,7 +79,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         lines.add(line)
         while (lines.size > 2000) lines.removeAt(0)
         runCatching {
-            if (engine == Engine.N64 && kernel.syncLog) FileOutputStream(logFile, true).use { it.write((line + "\n").toByteArray()); it.fd.sync() }
+            if (kernel.syncLog) FileOutputStream(logFile, true).use { it.write((line + "\n").toByteArray()); it.fd.sync() }
             else logFile.appendText(line + "\n")
         }
         listeners.forEach { runCatching { it(line) } }
@@ -130,7 +126,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
     val camera = CameraFeed(ctx, paths, ::log)
     @Volatile private var lmk: GuestLmk? = null
     val net = NetProxy(ctx, paths, ::log)
-    private val dns = DnsProxy(paths, img.api, img.engine == Engine.N64 && Kernel64.forApi(img.api).dnsLayoutProbe, ::log)
+    private val dns = DnsProxy(paths, img.api, Kernel64.forApi(img.api).dnsLayoutProbe, ::log)
     val runner by lazy { GuestRunner(paths, img) }
 
     private val extraStubs = ArrayList<VoldStub>()
@@ -147,6 +143,9 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         failure = null
         setState(State.PREPARING)
         try {
+            require(img.abi == "arm64-v8a") {
+                "This image (${img.abi}) is not supported: only 64-bit ARM firmware can boot"
+            }
             if (recoveryMode) doRecovery() else doBoot()
         } catch (t: Throwable) {
             failure = t.message ?: t.toString()
@@ -166,8 +165,9 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         log("image \"${img.name}\": recovery mode")
         if (!RecoveryImage.installed(paths)) error("this firmware has no recovery installed")
         val is64 = RecoveryImage.isElf64(paths)
-        val qemu = paths.nativeBin(if (is64) kernel.runner else Engine.KK.qemu)
-        if (!is64 && !(img.settings.native32 && img.api >= 14 && CpuInfo.hasAArch32) && !qemu.canExecute()) error("translator ${Engine.KK.qemu} is not executable")
+        if (!is64) error("only 64-bit recovery is supported")
+        val qemu = paths.nativeBin(kernel.runner)
+        if (!qemu.canExecute()) error("translator ${qemu.name} is not executable")
         killLeftovers()
         HostNative.limitStackSafe()
         TreeFixer(ctx, paths, img, ::log).fixup()   // framebuffer, input node
@@ -195,12 +195,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         val r = RecoveryImage.dir(paths)
         runCatching { File(r, "tmp/recovery.log").delete() }
         // debugging: run/recovery.strace traces the guest's system calls into run/recovery.trace
-        val trace = if (File(paths.bin, "recovery.strace").exists()) listOf("-strace", "-D", File(paths.bin, "recovery.trace").absolutePath) else emptyList()
-        val cmd = when {
-            img.settings.native32 && img.api >= 14 && CpuInfo.hasAArch32 && !is64 -> listOf(File(r, "sbin/recovery").absolutePath)
-            is64 -> listOf(qemu.absolutePath, "/sbin/recovery", File(r, "sbin/recovery").absolutePath)
-            else -> listOf(qemu.absolutePath, "-L", r.absolutePath, "-0", "/sbin/recovery") + trace + File(r, "sbin/recovery").absolutePath
-        }
+        val cmd = listOf(qemu.absolutePath, "/sbin/recovery", File(r, "sbin/recovery").absolutePath)
         val pb = ProcessBuilder(cmd)
             .directory(r).redirectErrorStream(true).redirectOutput(File(paths.bin, "recovery.out"))
         pb.environment().clear()
@@ -261,14 +256,14 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         }
         log("image \"${img.name}\": ${img.displayVersion}, ${img.skin}, engine ${engine.title}")
         if (!File(paths.root, "system/framework").isDirectory) error("firmware tree missing")
-        val qemu = paths.nativeBin(if (engine == Engine.N64) kernel.runner else engine.qemu)
+        val qemu = paths.nativeBin(kernel.runner)
         if (!qemu.canExecute()) error("translator ${qemu.name} is not executable")
-        if (engine == Engine.N64) log("· kernel ${kernel.tag} (${kernel.runner})")
+        log("· kernel ${kernel.tag} (${kernel.runner})")
         // the guest's SwiftShader (legacy, reads SwiftShader.ini from the process's directory, this one) finds one core
         // on Android and draws every frame in a single thread: MIUI 8 at 1080×1920 flipped pages at 19 fps, 59 with 8.
         // Every N64 kernel ships that build (n64-gl), and the guest's services and apps all run in this directory
         // (run/SwiftShader.off: the old single thread, to compare)
-        if (engine == Engine.N64) runCatching {
+        runCatching {
             if (File(paths.bin, "SwiftShader.off").exists()) File(paths.bin, "SwiftShader.ini").delete()
             else File(paths.bin, "SwiftShader.ini").writeText("[Processor]\nThreadCount=${Runtime.getRuntime().availableProcessors().coerceIn(1, 8)}\n")
         }
@@ -278,8 +273,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         // 1. дерево
         val fixer = TreeFixer(ctx, paths, img, ::log)
         fixer.fixup()
-        // политика звука уже подменялась раньше — обновить её файлы (обёртка/AOSP) до текущей версии
-        if (File(paths.root, "system/.aemu-parked/system#lib#hw#audio_policy.default.so").isFile) swapAudioPolicy()
+        // политика звука уже подменялась раньше — обновить её файлы до текущей версии
         GuestLog.clear(paths.root)
         val sd = Sdcard.setup(ctx, paths, img, ::log)
 
@@ -313,7 +307,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
          * anonymous memory that mprotect makes executable, which the translator already
          * handles, and nothing else in the pipeline changes.
          */
-        overrides["ro.kernel.qemu"] = if (engine == Engine.GB || img.api < 4) "0" else "1"
+        overrides["ro.kernel.qemu"] = "1"
         /*
          * Let system_server start SurfaceFlinger inside itself — that is the only one this image has.
          *
@@ -340,7 +334,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
          * starts surfaceflinger as its own init service and must keep the framework default.
          */
         if (img.api < 4) overrides["system_init.startsurfaceflinger"] = "1"
-        overrides["ro.kernel.qemu.gles"] = if (s.gpu && (s.hwui || engine == Engine.GB)) "1" else "0"
+        overrides["ro.kernel.qemu.gles"] = if (s.gpu && s.hwui) "1" else "0"
         /*
          * ro.sf.hw makes SurfaceFlinger take the hardware GL path.
          *
@@ -357,16 +351,14 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
          */
         if (!s.gpu && img.api < 4) overrides["ro.sf.hw"] = "0"
         overrides["qemu.gles"] = if (s.gpu) "1" else "0"
-        if (engine == Engine.N64) {             // SwiftShader (GLES 2/3 on the CPU) where the engine has it for this release
-            // (8.0+ libEGL picks the driver by name: 1 is the emulator's host GPU pipe, 2 is SwiftShader)
-            // (there libEGL takes it from /vendor/lib64/egl, and without that directory puts the flag back to 0)
-            val ss = if (File(paths.root, kernel.eglLib).isFile) kernel.gles else "0"
-            // (32-bit programs read it as 0 through the runner: they only have the GLES 1 renderer)
-            overrides["ro.kernel.qemu.gles"] = ss; overrides["qemu.gles"] = ss
-        }
+        // SwiftShader (GLES 2/3 on the CPU) where the engine has it for this release
+        // (8.0+ libEGL picks the driver by name: 1 is the emulator's host GPU pipe, 2 is SwiftShader)
+        // (there libEGL takes it from /vendor/lib64/egl, and without that directory puts the flag back to 0)
+        val ss = if (File(paths.root, kernel.eglLib).isFile) kernel.gles else "0"
+        overrides["ro.kernel.qemu.gles"] = ss; overrides["qemu.gles"] = ss
         var glBridge = false
         var glInfo = ""
-        if (engine == Engine.N64 && kernel.gpuBridge64 && s.gpu && File(paths.root, "${kernel.eglDir}/libGLES_aemu.so").isFile) {
+        if (kernel.gpuBridge64 && s.gpu && File(paths.root, "${kernel.eglDir}/libGLES_aemu.so").isFile) {
             val r = GlHost.start(paths.socket("aemu_gl").absolutePath)
             log("GPU bridge: $r")
             glBridge = r.startsWith("ok"); glInfo = r
@@ -375,12 +367,6 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         // contexts go to the same host renderer as on the 64-bit engine; the file's text is the mode (default 2: here the
         // "software" driver under the bridge is the engine's own, which has no texture EGLImages, and WebView's
         // threads share their tiles through those - in mode 1 they stay on it and a page draws only its background)
-        if (engine == Engine.KK && s.gpu && File(paths.dir, "glopen").isFile && File(paths.root, "system/lib/egl/libGLES_split.so").isFile) {
-            paths.socket("aemu_gl").parentFile?.mkdirs()
-            val r = GlHost.start(paths.socket("aemu_gl").absolutePath)
-            log("open GPU bridge (32-bit): $r")
-            if (r.startsWith("ok")) overrides["debug.aemu.gl"] = File(paths.dir, "glopen").readText().trim().takeIf { it.isNotEmpty() } ?: "2"
-        }
         // 7.0+ libEGL ignores egl.cfg and takes the first libGLES_*.so it finds; without the bridge: the software one
         if (img.api >= 24 && !s.gpu) {
             overrides["ro.hardware.egl"] = "android"
@@ -388,7 +374,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         // ro.boot.hardware comes from the boot loader on a phone (androidboot.hardware); ColorOS tells Qualcomm from
         // MediaTek by it (OplusTelephonyManager: starts with "qcom" or "mt"), and with neither its Telecom has no SoC
         // side at all: system_server dies in CallAudioManager. Named as the firmware's own init.<hardware>.rc is.
-        if (engine == Engine.N64 && kernel.bootHardwareProp) {
+        if (kernel.bootHardwareProp) {
             val hw = File(paths.root, "vendor/etc/init/hw").list().orEmpty().mapNotNull { Regex("^init[.](qcom|mt[0-9]+[a-z]*)[.]rc$").find(it)?.groupValues?.get(1) }.firstOrNull()
             if (hw != null) overrides["ro.boot.hardware"] = hw
         }
@@ -396,22 +382,13 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         overrides["qemu.sf.lcd_density"] = s.density.toString()
         // MIUI 10 forces the density of the phone's own panel from this one (440 on a 540-pixel screen)
         if (listOf("system/build.prop", "vendor/build.prop").any { runCatching { File(paths.root, it).readText() }.getOrDefault("").contains("persist.miui.density_v2") }) overrides["persist.miui.density_v2"] = s.density.toString()
-        overrides["ro.aemu.host"] = if (engine == Engine.N64) "native" else "qemu-user"
-        if (engine == Engine.N64) {
-            // the phone runs arm64 code only: the 32-bit zygote and its apps go through qemu-arm when it is there
-            if (n64Has32) {
-                overrides["ro.zygote"] = "zygote64_32"
-                overrides["ro.product.cpu.abilist"] = "arm64-v8a,armeabi-v7a,armeabi"
-                overrides["ro.product.cpu.abilist64"] = "arm64-v8a"
-                overrides["ro.product.cpu.abilist32"] = "armeabi-v7a,armeabi"
-            } else {
-                overrides["ro.zygote"] = "zygote64"
-                overrides["ro.product.cpu.abilist"] = "arm64-v8a"
-                overrides["ro.product.cpu.abilist64"] = "arm64-v8a"
-                overrides["ro.product.cpu.abilist32"] = ""
-            }
-        }
-        overrides["dalvik.vm.execution-mode"] = if (s.jit && !(engine == Engine.KK && img.api < 14)) "int:jit" else "int:fast"
+        overrides["ro.aemu.host"] = "native"
+        // the phone runs arm64 code only
+        overrides["ro.zygote"] = "zygote64"
+        overrides["ro.product.cpu.abilist"] = "arm64-v8a"
+        overrides["ro.product.cpu.abilist64"] = "arm64-v8a"
+        overrides["ro.product.cpu.abilist32"] = ""
+        overrides["dalvik.vm.execution-mode"] = if (s.jit) "int:jit" else "int:fast"
         if (s.lowRam || s.ramMb in 1..768) overrides["ro.config.low_ram"] = "true"
         if (s.ramMb > 0) {
             // Dalvik heap sized from the guest RAM budget (like a real device of that class)
@@ -423,14 +400,14 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         if (!s.hwui) overrides["debug.hwui.renderer"] = "skia"
         // the 64-bit engine has GLES only (bridge or SwiftShader), no Vulkan device: hwui of firmwares that default to
         // Vulkan (HyperOS 2, MediaTek) aborts "Assertion failed: !gpuCount" in system_server's RenderThread
-        else if (engine == Engine.N64) overrides["debug.hwui.renderer"] = "skiagl"
+        else overrides["debug.hwui.renderer"] = "skiagl"
         // PBO для текстур шрифтов (hwui 4.4+ на GLES3) ломают часть драйверов (Mali) — грузим текстуры напрямую
         if (HostInfo.gpu().contains("mali")) overrides["ro.hwui.use_gpu_pixel_buffers"] = "false"
         if (img.api in 19..20) overrides["persist.sys.dalvik.vm.lib"] = "libdvm.so"
         // зигота 4.4+ заранее открывает EGL; дети после fork наследуют соединение моста, и гостевая
         // библиотека моста уходит в бесконечную рекурсию (падение по стеку в каждом приложении)
         if (img.api >= 19) overrides["ro.zygote.disable_gl_preload"] = "1"
-        if (engine == Engine.N64) overrides.putAll(kernel.props)
+        overrides.putAll(kernel.props)
         if (glBridge) {
             overrides["ro.hardware.egl"] = "aemu"
             if (kernel.bridgeAsEmulation) {
@@ -444,15 +421,12 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             // GLES 3.0, or 3.1 when the phone's contexts have it (the renderer says "ES 3.1 to the guest")
             overrides["ro.opengles.version"] = if (glInfo.contains("ES 3.1 to the guest")) "196609" else "196608"
         }
-        // ART first boot compiles every app with dex2oat under qemu (minutes, single-threaded): by default only
+        // ART first boot compiles every app with dex2oat (minutes, single-threaded): by default only
         // skip it (verify-none: ART verifies classes lazily when an app runs) and use several threads; "full compilation" in the settings keeps machine code
         if (img.api >= 21) {
-            // (the native arm64 engine too: dex2oat is a 32-bit program there and runs translated; the boot image is
-            // still compiled in full, it has its own filter)
+            // (the native arm64 engine keeps this trade-off: a fast first boot instead of precompiled apps; the boot
+            // image is still compiled in full, it has its own filter)
             if (!s.fullDexopt) overrides["dalvik.vm.dex2oat-filter"] = "verify-none"
-            // 7.0+: PackageManager picks the filter per reason from pm.dexopt.*
-            if (img.api >= 24 && !s.fullDexopt && engine != Engine.N64) for (r in listOf("first-boot", "boot", "install", "bg-dexopt", "ab-ota", "core-app", "forced-dexopt", "nsys-library"))
-                overrides["pm.dexopt.$r"] = "verify-none"
             overrides["dalvik.vm.dex2oat-flags"] = "-j" + Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
             // 6.0 relocates the boot image to a random address (patchoat), which fails under qemu: keep it in place
             if (img.api >= 23) {
@@ -475,7 +449,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             overrides["ro.SecEDS.enable"] = "false"
         }
         // своя панель кнопок у нас — экранную панель гостя (4.x) прячем, чтобы не дублировать
-        overrides["qemu.hw.mainkeys"] = if (s.showNavBar && !(engine == Engine.N64 && kernel.navBarRequired)) "1" else "0"
+        overrides["qemu.hw.mainkeys"] = if (s.showNavBar && !kernel.navBarRequired) "1" else "0"
         // отладка: run/props.extra — строки ключ=значение поверх всего остального
         File(paths.bin, "props.extra").takeIf { it.isFile }?.readLines()?.forEach { l ->
             val k = l.substringBefore('=').trim()
@@ -484,7 +458,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         // 12+: package lists and settings stay binary XML (the default). An image once started with this set to false
         // (15.10, briefly) keeps the value in its saved properties, and 14 then cannot read its own text files
         // ("illegal attribute name: :strings" in DevicePolicyManagerService): put back explicitly.
-        if (engine == Engine.N64) overrides["persist.sys.binary_xml"] = "true"
+        overrides["persist.sys.binary_xml"] = "true"
         overrides["net.dns1"] = "8.8.8.8"
         overrides["net.dns2"] = "1.1.1.1"
         // в прошивках старая база часовых поясов — передаём текущее смещение, а не название зоны
@@ -500,21 +474,21 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         // "34" it took VNDK 34's list and vendor libbinder lost libapexsupport.so.
         val vndkLessVendor = File(paths.root, "vendor/build.prop").isFile && !later.containsKey("ro.vndk.version") &&
             File(paths.root, "system/etc/llndk.libraries.txt").isFile
-        if (engine == Engine.N64) kernel.propDefaults.forEach { (k, v) ->
+        kernel.propDefaults.forEach { (k, v) ->
             if (!(vndkLessVendor && k == "ro.vndk.version")) later.putIfAbsent(k, v)
         }
-        if (engine == Engine.N64 && kernel.derivedIdentity) deriveIdentity(later)
+        if (kernel.derivedIdentity) deriveIdentity(later)
         // Without Treble's own check (it needs SELinux), system_server of 12 compares the partitions' fingerprints
         // and shows "There's an internal problem with your device" when the vendor's is of another build - which it
         // is on every phone updated from an earlier release.
         // init reads the vendor's properties after the system's and a later value wins (but for ro.*): the generic
         // system part of such a firmware says a 36 MB Java heap, the vendor's file has the phone's real sizes
-        if (engine == Engine.N64 && kernel.vendorHeapProps) runCatching {
+        if (kernel.vendorHeapProps) runCatching {
             PropArea.parseProps(File(paths.root, "vendor/build.prop").readText()).forEach { (k, v) ->
                 if (k.startsWith("dalvik.vm.heap")) overrides.putIfAbsent(k, v)
             }
         }
-        if (engine == Engine.N64 && kernel.mediaProfilesFallback) runCatching {
+        if (kernel.mediaProfilesFallback) runCatching {
             val etc = File(paths.root, "vendor/etc")
             // (Qualcomm's libmedia opens _vendor, or the chip's name on bengal: _khaje, _scuba)
             listOf("media_profiles_V1_0.xml", "media_profiles.xml").firstOrNull { File(etc, it).isFile }?.let { have ->
@@ -523,7 +497,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
                 }
             }
         }
-        if (engine == Engine.N64 && kernel.oneFingerprint) runCatching {
+        if (kernel.oneFingerprint) runCatching {
             PropArea.parseProps(File(paths.root, "system/build.prop").readText())["ro.system.build.fingerprint"]?.let { fp ->
                 overrides["ro.vendor.build.fingerprint"] = fp; overrides["ro.bootimage.build.fingerprint"] = fp
             }
@@ -561,7 +535,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             log("init.rc: ${rcSet.size} setprop values, $added queued, later=${later.size}")
             log("init.rc: sample " + rcSet.entries.take(3).joinToString { "${it.key}=${it.value}" })
         }
-        if (!props.prepare(overrides, later, if (engine == Engine.N64) kernel.propAreaSize else PropArea.SIZE)) error("property area not ready")
+        if (!props.prepare(overrides, later, kernel.propAreaSize)) error("property area not ready")
         log("props after prepare: ro.FOREGROUND_APP_ADJ=" + (props.get("ro.FOREGROUND_APP_ADJ") ?: "<absent>"))
         fixer.skipPreBoot(props)
         fixer.noScreenSleep()
@@ -572,7 +546,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         props.serve()
         input.rateHz = s.touchHz
         input.mtMode = s.mtMode
-        input.wide = engine == Engine.N64
+        input.wide = true
         input.serve()
         frames.serve()
         if (s.radio) ril.serve() else log("radio: emulation disabled in settings")
@@ -612,11 +586,11 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         if (img.api >= 21) logd.start()
         if (img.api >= 14) runCatching { dns.ensure() }
         // the RAM the guest is told it has (its /proc/meminfo, scaled by the kernel): the framework sizes its background by it
-        if (engine == Engine.N64) runCatching {
+        runCatching {
             val f = File(paths.root, "dev/.aemu-ram")
             if (kernel.ramBudget) f.writeText((GuestRunner.guestRamMb(img.api, s.ramMb) * 1024L).toString()) else f.delete()
         }
-        lmk = GuestLmk(paths.root, s.lowRam, ::log, s.ramMb, engine == Engine.KK && img.api < 14).also { it.start() }
+        lmk = GuestLmk(paths.root, s.lowRam, ::log, s.ramMb, false).also { it.start() }
         val netCfg = if (s.netProxy) net.start() else GuestRunner.NetConfig()
         runner.sdcardHost = sd
         val r = GuestRunner(paths, img, netCfg.copy(glPath = if (s.gpu) "/dev/socket/gl" else null)).also {
@@ -643,14 +617,14 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         paths.creds.let { d -> d.listFiles()?.forEach { it.delete() }; d.mkdirs() }
         startBinder()
         if (!waitFor("binder socket", 15_000) { paths.binderSock.exists() }) error("binderd failed to start")
-        if (engine == Engine.N64 && kernel.treble) {
+        if (kernel.treble) {
             waitFor("hwbinder socket", 5_000) { paths.hwbinderSock.exists() }
             waitFor("vndbinder socket", 5_000) { paths.vndbinderSock.exists() }
         }
 
         // 11+: the linker takes its library namespaces (which APEX module gives which library to whom) from
         // /linkerconfig, written at every boot by the firmware's own generator; init runs it before any service
-        if (engine == Engine.N64 && File(paths.root, kernel.linkerConfigTool).isFile) runCatching {
+        if (File(paths.root, kernel.linkerConfigTool).isFile) runCatching {
             apexInfoList()
             File(paths.root, "linkerconfig").mkdirs()
             // (a generator that writes the one-namespace configuration of a device before Treble for
@@ -662,7 +636,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         }
 
         r.derivedExports = emptyMap()
-        if (engine == Engine.N64 && File(paths.root, "apex/com.android.sdkext/bin/derive_classpath").isFile) runCatching {
+        if (File(paths.root, "apex/com.android.sdkext/bin/derive_classpath").isFile) runCatching {
             val out = File(paths.root, "data/system/environ/classpath")
             out.parentFile?.mkdirs(); out.delete()
             val (code, msg) = r.run(listOf("/apex/com.android.sdkext/bin/derive_classpath", "/data/system/environ/classpath"), 30_000)
@@ -674,7 +648,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         val plan = servicePlan()
         var glDone = false
         // (debugging, see Kernel64.syncLog: only the first N services are started, then the guest is left as it is)
-        val stopAfter = if (engine == Engine.N64 && kernel.syncLog) runCatching { File(paths.root, "dev/.aemu-stop-after").readText().trim().toInt() }.getOrNull() else null
+        val stopAfter = if (kernel.syncLog) runCatching { File(paths.root, "dev/.aemu-stop-after").readText().trim().toInt() }.getOrNull() else null
         if (stopAfter != null) log("stop-after $stopAfter of: " + plan.filter { !it.onDemand }.mapIndexed { i, s -> "$i ${s.name}" }.joinToString())
         var started = 0
         for (svc in plan) {
@@ -691,10 +665,10 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
                 glUp(); glDone = true
             }
             // 10+: the package manager requires apexd's binder service, which is there once apexd reports "ready"
-            if (svc.name == "zygote" && engine == Engine.N64 && plan.any { it.name == "apexd" })
+            if (svc.name == "zygote" && plan.any { it.name == "apexd" })
                 waitFor("apexd", 15_000) { props.get("apexd.status") == "ready" }
             // 4.2+: заглушка bluetooth_manager до зиготы (system_server с ro.kernel.qemu=1 свою не поднимает)
-            if (svc.name == "zygote" && img.api >= 9 && engine != Engine.GB && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
+            if (svc.name == "zygote" && img.api >= 9 && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 // 2.3–4.1 look up "bluetooth" instead; without it BluetoothAdapter is null and the vendor's Bluetooth apps crash
                 val btName = if (img.api >= 17) "bluetooth_manager" else "bluetooth"
                 startService(GuestService("aemu-bt", listOf("/system/bin/app_process",
@@ -702,25 +676,25 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             }
             // (well before zygote: apexd of 10+ looks for vold first and only then registers its own service, which the
             // package manager requires)
-            if (svc.name == "surfaceflinger" && engine == Engine.N64 && kernel.binderVold && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
+            if (svc.name == "surfaceflinger" && kernel.binderVold && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 synchronized(procs) { procs.remove("aemu-vold") }?.let { runCatching { it.destroyForcibly() } }
                 startService(GuestService("aemu-vold", listOf("/system/bin/app_process",
                     "-Djava.class.path=/system/framework/aemu-stubs.jar", "/system/bin", "app.aemu.stub.VoldStub") + (if (kernel.volumeAtUserStart) listOf("userstart") else emptyList()), optional = true))
             }
             // 5.0–7.x: a registered network, otherwise ConnectivityService says "no active network" and browsers stay offline
-            if (svc.name == "zygote" && (if (engine == Engine.N64) kernel.registeredNetwork else img.api in 21..25) && engine != Engine.GB && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
+            if (svc.name == "zygote" && kernel.registeredNetwork && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 synchronized(procs) { procs.remove("aemu-net") }?.let { runCatching { it.destroyForcibly() } }
                 startService(GuestService("aemu-net", listOf("/system/bin/app_process",
                     "-Djava.class.path=/system/framework/aemu-stubs.jar", "/system/bin", "app.aemu.stub.NetStub") + (if (Kernel64.forApi(img.api).ethernetStandIn) listOf("ethernet") else emptyList()), optional = true))
             }
-            if (svc.name == "zygote" && engine == Engine.N64 && kernel.apexStandIn && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
+            if (svc.name == "zygote" && kernel.apexStandIn && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 apexStandInList()
                 synchronized(procs) { procs.remove("aemu-apex") }?.let { runCatching { it.destroyForcibly() } }
                 startService(GuestService("aemu-apex", listOf("/system/bin/app_process",
                     "-Djava.class.path=/system/framework/aemu-stubs.jar", "/system/bin", "app.aemu.stub.ApexStub"), optional = true))
             }
             // services the firmware's programs call unchecked and nothing here registers
-            if (svc.name == "zygote" && engine == Engine.N64 && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
+            if (svc.name == "zygote" && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 val names = Kernel64.forApi(img.api).standInServices.filter { (name, user) ->
                     runCatching { String(File(paths.root, user.substringBefore('#')).readBytes(), Charsets.ISO_8859_1).contains(user.substringAfter('#', name)) }.getOrDefault(false) }.keys
                 synchronized(procs) { procs.remove("aemu-standin") }?.let { runCatching { it.destroyForcibly() } }
@@ -742,131 +716,57 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
 
     private fun startBinder() {
         val sock = paths.binderSock.absolutePath
-        when (engine) {
-            // 1.x runs on the SENSES translator, whose /dev/binder client speaks the SB protocol;
-            // the engine's binderd speaks a different one, so those two cannot meet. This daemon is
-            // built from the same protocol header the translator was built with.
-            Engine.KK -> spawn("binderd", listOf(paths.nativeBin(if (img.api < 4) "libsensesbinderd.so" else engine.binderd).absolutePath, "-s", sock) +
-                if (img.api < 4 && settings.verboseLog) listOf("-v") else emptyList(), emptyMap())
-            Engine.N64 -> {
-                val env = if (File(paths.bin, "binder.verbose").exists()) mapOf("AEMU_BINDER_VERBOSE" to "1") else emptyMap()
-                val bin = paths.nativeBin(kernel.binderd).absolutePath
-                spawn("binderd", listOf(bin, sock), env)
-                if (kernel.treble) {
-                    spawn("hwbinderd", listOf(bin, paths.hwbinderSock.absolutePath), env)
-                    spawn("vndbinderd", listOf(bin, paths.vndbinderSock.absolutePath), env)
-                    log("· Treble hwbinder and vndbinder daemons started")
-                }
-            }
-            Engine.GB -> if (File(paths.bin, "binderd.kk").exists()) {
-                // эксперимент: более новый binderd движка KK
-                spawn("binderd", listOf(paths.nativeBin(Engine.KK.binderd).absolutePath, "-s", sock), emptyMap())
-            } else {
-                Slot.start(ctx, BinderSlot::class.java, listOf("binderd", "-s", sock), emptyMap(), paths.log("binderd"))
-                log("· binderd started (:binder service)")
-            }
+        val env = if (File(paths.bin, "binder.verbose").exists()) mapOf("AEMU_BINDER_VERBOSE" to "1") else emptyMap()
+        val bin = paths.nativeBin(kernel.binderd).absolutePath
+        spawn("binderd", listOf(bin, sock), env)
+        if (kernel.treble) {
+            spawn("hwbinderd", listOf(bin, paths.hwbinderSock.absolutePath), env)
+            spawn("vndbinderd", listOf(bin, paths.vndbinderSock.absolutePath), env)
+            log("· Treble hwbinder and vndbinder daemons started")
         }
     }
 
     private fun glUp() {
         if (!settings.gpu) { log("GPU bridge off, software rendering"); return }
-        val (w, h) = if (engine == Engine.GB) 480 to 800 else settings.width to settings.height
-        paths.glSock.parentFile?.mkdirs()
-        paths.glSock.delete()
-        when (engine) {
-            Engine.N64 -> {
-                log("native arm64: graphics are served by the engine's own HALs")
-                // ...except for 32-bit programs, which draw through the 4.4 engine's GPU bridge (its frame file is not shown)
-                if (kernel.gpuBridge32 != null && n64Has32) {
-                    spawn("glserverd", listOf(paths.nativeBin(Engine.KK.glserverd).absolutePath,
-                        "-s", paths.glSock.absolutePath, "-fb", File(paths.bin, "gl32.fb").absolutePath, "-w", "$w", "-h", "$h"), glServerEnv())
-                    waitFor("GL bridge socket", 10_000) { paths.glSock.exists() }
-                }
-            }
-            Engine.GB -> {
-                Slot.start(ctx, GlSlot::class.java,
-                    listOf("glserverd", "-s", paths.glSock.absolutePath, "-fb", paths.fb.absolutePath, "-w", "$w", "-h", "$h"),
-                    emptyMap(), paths.log("glserverd"))
-                waitFor("GL bridge socket", 10_000) { paths.glSock.exists() }
-            }
-            Engine.KK -> {
-                if (surface == null) waitFor("screen surface", 10_000) { surface != null }
-                val sf = surface
-                HostNative.relaxFdsanSafe()
-                // 5.0+: hwui's GL stream has crashed the in-app bridge (SIGSEGV in serve_one_raw took the whole app down);
-                // the standalone glserverd keeps such a crash inside its own process
-                if (img.api < 21 && sf != null && GlBridge.start(sf, paths.glSock.absolutePath, paths.log("glbridge").absolutePath, w, h, false)) {
-                    log("★ GPU bridge running in-app: frames render straight to the surface")
-                    waitFor("GL bridge socket", 5_000) { paths.glSock.exists() }
-                    return
-                }
-                log(if (img.api >= 21) "GPU bridge: standalone glserverd" else "in-app GPU bridge failed, falling back to standalone glserverd")
-                spawn("glserverd", listOf(paths.nativeBin(engine.glserverd).absolutePath,
-                    "-s", paths.glSock.absolutePath, "-fb", paths.fb.absolutePath,
-                    "-notify", paths.frameSock.absolutePath, "-w", "$w", "-h", "$h"), glServerEnv())
-                waitFor("GL bridge socket", 10_000) { paths.glSock.exists() }
-            }
-        }
-    }
-
-    /** the 4.4 engine's GL server reads every GL call of a client with its own system calls; native/glbuf reads the
-     *  client sockets in large chunks instead (7.1 GLES 2/3 scenes were bound by those reads) */
-    private fun glServerEnv(): Map<String, String> {
-        val buf = paths.nativeBin("libglbuf.so")
-        return if (buf.isFile) mapOf("LD_PRELOAD" to buf.absolutePath) else emptyMap()
+        log("native arm64: graphics are served by the engine's own HALs")
     }
 
     /** guest files this kernel ships (asset names) */
     private val engineFiles: Set<String> by lazy { listOf("engines/n64-${kernel.tag}", kernel.gsiAssets).flatMap { runCatching { EngineAssets.list(ctx, it) }.getOrNull().orEmpty().asList() }.toSet() }
 
-    private val n64Has32: Boolean get() = paths.nativeBin("libqemu_arm.so").canExecute() &&
-            File(paths.root, "system/bin/app_process32").isFile
-
-    val glInApp: Boolean get() = engine == Engine.KK && GlBridge.running()
-
-    private fun startService(svc0: GuestService, propsFile: File? = null) {
-        // The second zygote is of the other word size than the first. A firmware that ships all three zygote rc files
-        // and does not name one (GSI 10: no ro.zygote) can leave both 64-bit in the plan - then 32-bit apps have no
-        // zygote and system_server dies at boot ("Unsupported zygote ABI: armeabi-v7a").
-        fun is64(path: String?): Boolean = path != null && runCatching {
-            File(paths.root, path.removePrefix("/")).inputStream().use { i -> ByteArray(5).also { i.read(it) }[4].toInt() == 2 }
-        }.getOrDefault(false)
-        val svc = if (svc0.name == "zygote_secondary" && is64(svc0.argv.firstOrNull()) &&
-            is64(img.services.firstOrNull { it.name == "zygote" }?.argv?.firstOrNull()) &&
-            File(paths.root, "system/bin/app_process32").isFile)
-            svc0.copy(argv = listOf("/system/bin/app_process32") + svc0.argv.drop(1)) else svc0
+    private fun startService(svc: GuestService, propsFile: File? = null) {
         if (!File(paths.root, svc.argv.first().removePrefix("/")).isFile) {
             log("· ${svc.name}: ${svc.argv.first()} missing, skipping")
             return
         }
-        if (engine == Engine.N64 && ((svc.name == "zygote_secondary" && !n64Has32) || svc.argv.first().substringAfterLast('/') in N64_SKIP)) return
-        if (engine == Engine.N64 && !paths.nativeBin("libqemu_arm.so").canExecute() && !runsNatively(File(paths.root, svc.argv.first().removePrefix("/")))) {
+        if (svc.name == "zygote_secondary" || svc.argv.first().substringAfterLast('/') in N64_SKIP) return
+        if (!runsNatively(File(paths.root, svc.argv.first().removePrefix("/")))) {
             log("· ${svc.name}: 32-bit program, skipped by the native arm64 engine")
             return
         }
         val extra = LinkedHashMap<String, String>()
-        for ((sock, mode) in svc.sockets) extra["DHD_SOCK_$sock"] = "${paths.socket(sock).absolutePath},${if (engine == Engine.N64) mode else mode.substringBefore(',')}"
+        for ((sock, mode) in svc.sockets) extra["DHD_SOCK_$sock"] = "${paths.socket(sock).absolutePath},$mode"
         if (svc.uid != 0) { extra["DHD_UID"] = svc.uid.toString(); extra["DHD_GID"] = svc.gid.toString() }
         var props = propsFile
         // звук: с ro.kernel.qemu=1 mediaserver берёт эмуляторный вывод в /dev/eac
         if (svc.name == "mediaserver") props = this.props.privateCopy("media", mapOf("ro.kernel.qemu" to "1"))
-        val argv = if (svc.name == "zygote" && (!settings.jit || engine == Engine.KK && img.api < 14) && img.runtime == "dalvik")
+        val argv = if (svc.name == "zygote" && !settings.jit && img.runtime == "dalvik")
             svc.argv.take(1) + "-Xint:fast" + svc.argv.drop(1) else svc.argv
         // отладка: файл run/strace.<служба> включает трассировку системных вызовов qemu
         if (File(paths.bin, "strace.${svc.name}").exists()) extra["QEMU_STRACE"] = "1"
-        if (engine == Engine.N64 && props != null) extra["AEMU64_PROPS_FILE"] = props.absolutePath
+        if (props != null) extra["AEMU64_PROPS_FILE"] = props.absolutePath
         // the engine's own 64-bit HAL service over a vendor's firmware: its libraries are the engine's copy of its VNDK
-        if (engine == Engine.N64) kernel.ownVndkDir?.let { dir ->
+        kernel.ownVndkDir?.let { dir ->
             val name = svc.argv.first().removePrefix("/").replace('/', '#')
             if (name.startsWith("vendor#bin#") && name !in kernel.firmwareOwn && File(paths.root, dir).isDirectory &&
                 name in engineFiles && runsNatively(File(paths.root, svc.argv.first().removePrefix("/")))) extra["AEMU64_LIBPATH"] = "/$dir"
         }
-        if (engine == Engine.N64) kernel.ownLibDirs[svc.argv.first().removePrefix("/").replace('/', '#')]?.let { dir ->
+        kernel.ownLibDirs[svc.argv.first().removePrefix("/").replace('/', '#')]?.let { dir ->
             // (several directories: "a:b", searched in that order)
             val dirs = dir.split(':').filter { File(paths.root, it).isDirectory }
             if (dirs.isNotEmpty()) extra["AEMU64_LIBPATH"] = dirs.joinToString(":") { "/$it" }
         }
-        spawn(svc.name, guestRunner.cmdline(argv, props), guestRunner.env(extra))
+        spawn(svc.name, guestRunner.cmdline(argv), guestRunner.env(extra))
     }
 
     /** a 64-bit ELF or a script */
@@ -973,7 +873,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
     private fun onProp(k: String, v: String) {
         if (k == "sys.powerctl") { powerRequest(v); return }
         // SurfaceFlinger has just come up (it resets this before starting the boot animation)
-        if (k == "service.bootanim.exit" && v == "0" && engine == Engine.N64 && kernel.clientComposition)
+        if (k == "service.bootanim.exit" && v == "0" && kernel.clientComposition)
             Thread { clientComposition() }.start()
         if (k == "service.bootanim.exit" && v == "1" && screenUpAt == 0L) screenUpAt = System.currentTimeMillis()
         if ((k == "sys.boot_completed" || k == "dev.bootcomplete") && v == "1" && bootDoneAt == 0L) {
@@ -1068,7 +968,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         if (skipWizardNow()) return   // the system comes up again and gets here once more
         // (again: something in the first seconds after the boot completes turns it back off, and it is not known what;
         // a call made half a minute later stays)
-        if (engine == Engine.N64 && kernel.clientComposition) Thread {
+        if (kernel.clientComposition) Thread {
             for (wait in longArrayOf(0, 10_000, 20_000)) {
                 Thread.sleep(wait)
                 if (state != State.RUNNING) return@Thread
@@ -1076,7 +976,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             }
         }.start()
         r.run(listOf("/system/bin/sh", "-c", "export PATH=/system/bin:/system/xbin:\$PATH; svc power stayon true"), 60_000)
-        if (engine == Engine.N64 && kernel.webViewSingleProcess)
+        if (kernel.webViewSingleProcess)
             runCatching { guestShell("cmd webviewupdate disable-multiprocess", 30_000) }
         TreeFixer(ctx, paths, img, ::log).noScreenSleep()
         disableBrokenComponents()
@@ -1233,8 +1133,6 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
                         synchronized(procs) { procs["zygote"] }?.let { z -> pidOf(z)?.let { runCatching { AProcess.sendSignal(it, 9) } } }
                         continue
                     }
-                    // родной audio_policy производителя может падать с нашим HAL — подменяем на AOSP
-                    if (name == "mediaserver" && (code == 139 || code == 134)) swapAudioPolicy(crashed = n >= 3)
                     // (init restarts every service that is not oneshot; a HAL that leaves when its only client, system_server, is
                     // restarted would otherwise keep the new system_server waiting for it forever)
                     val hal = name.contains("-hal-") && n < 3
@@ -1247,49 +1145,6 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
                 }
             }
         }, "vm-watchdog").apply { isDaemon = true; start() }
-    }
-
-    /**
-     * Ставит политику AOSP 4.3 за обёрткой: родная сохраняется, лишние потоки производителя
-     * (Samsung: 0..14 против 0..9 в AOSP) обёртка сводит к MUSIC, чтобы AOSP-код не писал за массив.
-     */
-    private fun swapAudioPolicy(crashed: Boolean = false) {
-        if (img.api < 16) return
-        val f = File(paths.root, "system/lib/hw/audio_policy.default.so")
-        val aosp = File(paths.root, "system/lib/libaemu_apaosp.so")
-        val parked = File(paths.root, "system/.aemu-parked/system#lib#hw#audio_policy.default.so")
-        // MediaTek: AudioPolicyService переделан (другие ops и слоты), политика AOSP в нём падает.
-        // Родная политика MTK падала только из-за проверки DRVB, которую теперь снимает TreeFixer
-        if (TreeFixer.isMtkAudio(paths.root)) {
-            if (parked.isFile) runCatching {
-                parked.copyTo(f, overwrite = true); parked.delete(); aosp.delete()
-                log("audio: MediaTek, restored stock audio_policy")
-            }
-            return
-        }
-        // the AOSP policy itself crashes in some vendors' audio services (Samsung 4.4: its first output is not found
-        // right after it is added): after three more crashes in a row it is taken out again for good, and mediaserver
-        // runs as it did before the swap
-        val bad = File(paths.root, "system/.aemu-parked/audio_policy.aosp-bad")
-        if (bad.isFile) return
-        fun assetSize(n: String) = runCatching { EngineAssets.size(ctx, "engines/kk/$n") }.getOrDefault(-1L)
-        if (aosp.length() == assetSize("audio_policy.default.so") && f.length() == assetSize("audio_policy.wrap.so")) {
-            if (!crashed) return
-            runCatching {
-                bad.parentFile?.mkdirs(); bad.writeText("")
-                aosp.delete()
-                if (parked.isFile) { parked.copyTo(f, overwrite = true); parked.delete() } else f.delete()
-                log("audio: the AOSP audio_policy crashes here too, removed it")
-            }
-            return
-        }
-        runCatching {
-            parked.parentFile?.mkdirs()
-            if (!parked.isFile && f.isFile) f.copyTo(parked, overwrite = true)
-            EngineAssets.open(ctx, "engines/kk/audio_policy.default.so").use { i -> aosp.outputStream().use { o -> i.copyTo(o) } }
-            EngineAssets.open(ctx, "engines/kk/audio_policy.wrap.so").use { i -> f.outputStream().use { o -> i.copyTo(o) } }
-            log("audio: firmware audio_policy crashes, installed AOSP one (stock kept)")
-        }
     }
 
     @Volatile private var plannedRestart = false

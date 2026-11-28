@@ -32,7 +32,6 @@
     <string name="help_title">支持的固件</string>
     <string name="help_text">• Android 2.3–4.4：32 位 ARM 固件，通过 QEMU 运行。\n• Android 5.0–17：arm64 固件和 GSI，在手机上原生运行。\n\n格式：\n• CWM/TWRP 卡刷 ZIP（MIUI、CyanogenMod、移植包、大多数第三方 ROM）；\n• 三星：Odin .tar / .tar.md5，或包含 AP_*.tar.md5 的 ZIP；\n• Google 出厂镜像（.tgz / .zip）；\n• system.img（ext4、sparse），TWRP 备份 system.ext4.win；\n• 含 system.new.dat(.br) + system.transfer.list 的 OTA 包。\n\n压缩包中最好包含 boot.img：服务启动顺序从中读取。</string>
     <string name="vs_screen">客户机屏幕</string>
-    <string name="vs_fixed_2x">Android 2.x 使用固定的 480×800、240 dpi 屏幕。</string>
     <string name="vs_screen_hint">屏幕越小，系统越快。</string>
     <string name="vs_perf">性能</string>
     <string name="vs_gpu">手机 GPU</string>
@@ -41,8 +40,6 @@
     <string name="vs_hwui_sub">更流畅，但部分固件会出现花屏。</string>
     <string name="vs_jit">Dalvik JIT</string>
     <string name="vs_jit_sub">更快；关闭后挑剔的固件更稳定。</string>
-    <string name="vs_legacy">备用 2.x 引擎</string>
-    <string name="vs_legacy_sub">旧版 Desire HD 引擎：仅 GLES 1.x，480×800 屏幕。主引擎失败时使用。</string>
     <string name="vs_lowram">低内存模式</string>
     <string name="vs_lowram_sub">ro.config.low_ram — 系统节省内存。</string>
     <string name="vs_proxy">现代 TLS 代理</string>
@@ -161,9 +158,6 @@
     <string name="vs_fulldex_sub">ART 将应用编译为机器码：首次启动和安装慢得多，应用运行更快</string>
     <string name="as_led">通知指示灯</string>
     <string name="as_led_sub">在屏幕上方显示客体手机的 LED</string>
-    <string name="vs_native32">硬件 32 位执行</string>
-    <string name="vs_native32_sub">不经转译器直接在 CPU（AArch32 EL0）上运行；快得多。</string>
-    <string name="vs_native32_unsupported">设备 CPU 不支持 AArch32 EL0；使用 QEMU 转译。</string>
     <string name="m_terminal">终端</string>
     <string name="vmos_add_title">添加虚拟机</string>
     <string name="vmos_tab_roms">已安装的 ROM</string>
