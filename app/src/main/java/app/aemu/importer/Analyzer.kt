@@ -2,6 +2,7 @@ package app.aemu.importer
 
 import android.content.Context
 import app.aemu.core.Engine
+import app.aemu.core.FirmwareSupport
 import app.aemu.core.GuestImage
 import app.aemu.core.InitPlan
 import app.aemu.core.PropArea
@@ -31,6 +32,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         val all = LinkedHashMap<String, String>().apply { putAll(deflt); build.forEach { (k, v) -> if (!(k.startsWith("ro.") && containsKey(k))) put(k, v) } }
 
         val api = all["ro.build.version.sdk"]?.toIntOrNull() ?: guessApi(all["ro.build.version.release"])
+        FirmwareSupport.requireSupported(api)
         val release = all["ro.build.version.release"] ?: "?"
         // who made it: a generic system image (10+, "missi" of Xiaomi) leaves the brand, the model and the skin's
         // version to the product, vendor and odm partitions. Only for the name shown; the rest reads what init reads.
@@ -225,7 +227,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
     }
 
     private fun guessApi(rel: String?): Int = when {
-        rel == null -> 19
+        rel == null -> 0
         rel.startsWith("1.0") -> 1; rel.startsWith("1.1") -> 2; rel.startsWith("1.5") -> 3; rel.startsWith("1.6") -> 4
         rel.startsWith("2.0") -> 5; rel.startsWith("2.1") -> 7; rel.startsWith("2.2") -> 8; rel.startsWith("2.3") -> 10
         rel.startsWith("3.0") -> 11; rel.startsWith("3.1") -> 12; rel.startsWith("3.2") -> 13
@@ -236,7 +238,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         rel.startsWith("9") -> 28; rel.startsWith("10") -> 29; rel.startsWith("11") -> 30
         rel.startsWith("12") -> 31; rel.startsWith("13") -> 33; rel.startsWith("14") -> 34
         rel.startsWith("15") -> 35; rel.startsWith("16") -> 36; rel.startsWith("17") -> 37
-        else -> 19
+        else -> 0
     }
 
     private fun skin(p: Map<String, String>): String {

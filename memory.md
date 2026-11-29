@@ -10,7 +10,7 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 
 - 宿主 UI 在 `app.aemu` 主进程；客户机运行在 `app.aemu:vm` 进程。
 - 单模块 Kotlin + Compose（Material3）；`compileSdk 36` / `minSdk 26` / `targetSdk 28`（有意固定，guest 二进制需从应用数据目录执行）。
-- 仅 `arm64-v8a`，引擎 N64；不支持 32 位固件、32 位应用与 32 位 recovery。
+- 仅支持 Android 7.0–17（API 24–37）的 `arm64-v8a` 固件，引擎 N64；不支持越界版本、32 位固件、32 位应用与 32 位 recovery。版本门禁由 `FirmwareSupport` 统一判断，导入与所有启动入口共用。
 - 分支 `no32`；当前版本 `0.0.11.19`（versionCode 129）。
 
 ## 2. 长期约束
@@ -74,6 +74,8 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 - 导出的绝对符号链接改写（GMS `app_chimera` 场景）未在设备上命中真实案例。
 - `pruneSdcards` 仅随删除触发；缺少 README 标记的目录不会被自动清理。
 - 引擎 arm64-only，32 位固件/应用无运行路径，这是产品约束而非缺陷。
+- l10n 漂移（事故教训）：`app/l10n/keys.py` 与 `langs/*.py` 已与提交的 `strings.xml` 严重脱节（py 约 99 键，XML 约 279 键；仓库只跟踪 `values/` 与 `values-zh-rCN/` 两个 XML）。**禁止运行 `python app/l10n/gen.py`**：它会按 py 重写 XML，删除约 180 个键并生成 16 个未跟踪 locale 目录，导致 Kotlin 编译失败。新增/修改用户可见文案直接编辑这两个 XML 并保持中英同步。恢复方法：`git checkout HEAD -- app/src/main/res/` 后删掉 gen.py 生成的未跟踪目录，再手工重放改动。
+- 本地无 bash 在 PATH，但 git 自带 `bash.exe`（Git 安装目录下 `bin/bash.exe`），可用于对 `native/qemuarm/*.sh` 做 `bash -n` 语法检查；Windows 上无 WSL/git-bash-in-PATH 时不要假设能直接跑 bash。
 
 ## 5. 环境与验证
 
@@ -106,13 +108,19 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - **2026-11-29**：三镜像启动耗时实测：API 31 约 17–19 秒、API 30 约 20 秒、API 25（Google SDK arm64）稳定 45 秒。API 25 的 30 秒差值是 `WindowManagerService` 的启动超时：guest 系统日志依次出现 `App freeze timeout expired.` 与 `***** BOOT TIMEOUT: forcing display enabled`，之后才 `Finishing user boot 0` / `BOOT_COMPLETE`；等待期间 guest `surfaceflinger` 持续占满约 2 个核。该系统日志在 `<镜像>/root/dev/log/system`（`system`/`radio` 缓冲区落盘，`main` 是符号链接）。已导入镜像的属性来自 `<镜像>/props.base` 二进制属性区，改 `system/build.prop` 不影响开机属性（实测条目数不变）。
 - **2026-11-29**：服务计划改为“只启动 vendor manifest 声明的 HAL”（`InitPlan.halDecls`/`halWanted`）：本地安装的 `vendor/etc/vintf/manifest.xml` 是框架唯一会等待的清单，清单外 `/vendor/bin/hw` 程序不再启动——同 HAL 更高版本的重复实现、未声明硬件的 HAL、HIDL/AIDL 格式不符、声明为 passthrough 的 HAL 都跳过，`android.hardware.gnss` 例外保留。实测 kptmnx（API 30）启动 20 s → 16–17 s，HAL 崩溃日志 54 条 → 0；arsib6 17 s、9fr9k6 47 s 不变。每次启动在 `run/aemu.log` 写一行 `vendor HALs not in the manifest, not started: …` 便于排查。
 - **2026-11-29**：默认关闭开机动画与系统动画：`GuestVm.prepare` 对全部固件注入 `debug.sf.nobootanimation=1`（`later.putIfAbsent`，镜像自己声明则不覆盖；A7_1 档案里的单独设置已移除）；`afterBoot` 再用 `settings put` 把 `window/transition/animator_duration_scale` 置 0（API ≤16 写 system 命名空间，17+ 写 global），写入镜像设置库后持久生效。API 25 的 30 秒 WMS `BOOT_TIMEOUT` 随之消失。实测 kptmnx 17 s、arsib6 17 s、9fr9k6 17 s，`getprop debug.sf.nobootanimation`=1、三个 scale 均为 0，桌面显示正常。
+- **2026-11-29**：实施 32PLAN Phase 0：新增 `FirmwareSupport` 统一 API 24–37 门禁；导入拒绝越界和无法识别的版本，已有镜像在 VM 构造及 `Kernel64.forApi()`、TreeFixer 之前拒绝启动，普通启动、ACTION_BOOT 和 recovery 共用。未知 release 不再默认按 API 19；新增英文/中文提示与边界单元测试。设备验证 API 23 和未知版本导入均显示中文错误且不留镜像；临时 API 23 旧配置经 ACTION_BOOT 未生成任何运行文件。`testStandardDebugUnitTest` 6 项与 `assembleStandardDebug` 通过。
+
+- **2026-11-30**：实施 32PLAN Phase 1A（QEMU 重建 CI）。新增 `native/qemuarm/build-bootstrap.sh`、`build-inner-bootstrap.sh` 与 `.github/workflows/qemu-arm-bootstrap.yml`（一次性引导，`workflow_dispatch` + `ubuntu-24.04-arm`）：在真实 arm64 runner 上从网络装工具链、枚举已装包，生成 `dependencies.lock` 并交接给已审计的 `build-inner.sh` 构建；`dependencies.lock` 由运行产出、禁止手编。基线哈希已用真实下载核对（QEMU 8.2.4 `ecf5537…`、Alpine 3.20.10 minirootfs、main/community APKINDEX，均与官方源一致）。用真实 APKINDEX 模拟证明引导生成的锁能通过 `build-android.sh` 校验（全索引 24040 包的 name/version 正则通过）。修复 `build-android.sh` version 正则缺 `-` 导致所有 Alpine 版本（含 `-rN`）被拒的 bug；4 个 shell 脚本均通过 `bash -n`。`gh` 本地未登录，需用户在 GitHub Web 手动触发 `qemu-arm-bootstrap.yml`，审查 artifact 中的 `dependencies.lock` 后提交，再触发 `qemu-arm.yml` 做离线复现。32PLAN §7.2 与 Phase 1A 已同步记录引导流程。
+- **2026-11-30**：32PLAN Phase 1B 设计调查完成，结论：ARM32/arm64 Binder ABI 转换放在 N64 `bclient.c`（seccomp 前端），不放 QEMU ioctl 前端。依据：binder ioctl 被每进程 seccomp（exec 进 qemu-arm 后仍保留）拦截后直接交 `bclient.c` 的 `binder_ioctl`，QEMU 不参与命令分发；`-B 0` 使 guest 地址==宿主地址，`g_is32` 已在共享单元可用；shim↔daemon 线协议（`bproto.h`）带显式 64 位尺寸、与位数无关，故 `binderd64` 不改、所有位数同一服务域（满足不引入独立 SENSES `GUEST_BINDER` 域）。策略：在 guest↔shim 边界按 `g_is32` 做 32↔64 规整，BC_* 命令按低 16 位匹配以兼容两种 size 编码。矩阵审计：`bclient.c` 在 API 24–37 有 5 个漂移变体（{24,25}、{26,27,28}、{29,30}、{31,33,34,35}、{36,37}，API 32 无目录），改动须覆盖全部 5 个。结论已写入 32PLAN §5.4 与 Phase 1B 第 1 步。
 
 ## 7. 待办
 
 - 在可用的 GMS 镜像上验证依赖提示（按库名）与 Google 组交互。
 - 找同时含 32 位应用/跨分区同名应用的镜像，验证 `apps32` 去重与缓存匹配。
 - 为 `AppTrim`、`FirmwareExport` 的路径与过滤逻辑补单元测试。
-- 提交 `AGENTS.md` 与本文件。
+- 用户在 GitHub Web 手动触发 `.github/workflows/qemu-arm-bootstrap.yml` → 审查 artifact 中的 `dependencies.lock` → 提交 → 触发 `qemu-arm.yml` 做一次离线复现构建，核对全静态 16 KiB 对齐的 `qemu-arm`，完成 Phase 1A。
+- Phase 1B 实现：按 §5.4 结论在 5 个 `bclient.c` 变体的 guest↔shim 边界实现 32↔64 规整，并用最小 ioctl 探针在设备上确认 32 位命令号/结构偏移与各 ROM libbinder 一致。
+- 提交 `AGENTS.md`、本文件及 Phase 0/1A 的未提交变更（分提交：Phase 0 门禁、Phase 1A CI 脚本与工作流、32PLAN 与 memory 文档）。
 
 ## 8. 与代理记忆的关系
 

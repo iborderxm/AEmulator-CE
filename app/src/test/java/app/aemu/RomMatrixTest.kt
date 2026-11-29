@@ -7,7 +7,7 @@ import org.junit.Test
 class RomMatrixTest {
 
     private fun guessApi(rel: String?): Int = when {
-        rel == null -> 19
+        rel == null -> 0
         rel.startsWith("1.0") -> 1; rel.startsWith("1.1") -> 2; rel.startsWith("1.5") -> 3; rel.startsWith("1.6") -> 4
         rel.startsWith("2.0") -> 5; rel.startsWith("2.1") -> 7; rel.startsWith("2.2") -> 8; rel.startsWith("2.3") -> 10
         rel.startsWith("3.0") -> 11; rel.startsWith("3.1") -> 12; rel.startsWith("3.2") -> 13
@@ -18,7 +18,7 @@ class RomMatrixTest {
         rel.startsWith("9") -> 28; rel.startsWith("10") -> 29; rel.startsWith("11") -> 30
         rel.startsWith("12") -> 31; rel.startsWith("13") -> 33; rel.startsWith("14") -> 34
         rel.startsWith("15") -> 35; rel.startsWith("16") -> 36; rel.startsWith("17") -> 37
-        else -> 19
+        else -> 0
     }
 
     private fun detectSkin(p: Map<String, String>, files: Set<String> = emptySet()): String {
@@ -66,6 +66,8 @@ class RomMatrixTest {
         assertEquals(30, guessApi("11"))
         assertEquals(34, guessApi("14"))
         assertEquals(37, guessApi("17"))
+        assertEquals(0, guessApi(null))
+        assertEquals(0, guessApi("not-a-version"))
     }
 
     @Test

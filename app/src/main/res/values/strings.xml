@@ -19,9 +19,11 @@
     <string name="storage_text">Allow access to all files: then each system’s memory card lives in the AEmulatorCECE folder of internal storage — handy for APKs, music and photos.</string>
     <string name="allow">Allow</string>
     <string name="empty_title">No systems yet</string>
-    <string name="empty_text">Add an ARM firmware for Android 2.3–6.0: a recovery ZIP, an Odin archive (.tar.md5), system.img or a factory image.</string>
+    <string name="empty_text">Add arm64 firmware for Android 7.0–17 (API 24–37): a recovery ZIP, an Odin archive (.tar.md5), system.img or a factory image.</string>
     <string name="empty_help">Which files work?</string>
     <string name="import_failed">Import failed</string>
+    <string name="unsupported_firmware_api">This firmware uses Android API %1$d. Only Android 7.0–17 (API 24–37) is supported.</string>
+    <string name="unsupported_firmware_unknown">The Android version cannot be determined. Only Android 7.0–17 (API 24–37) is supported.</string>
     <string name="import_running">Importing firmware</string>
     <string name="import_done">Firmware added</string>
     <string name="import_start">Starting</string>
@@ -31,7 +33,7 @@
     <string name="start">Start</string>
     <string name="rename">Rename</string>
     <string name="help_title">Supported firmware</string>
-    <string name="help_text">• Android 2.3–4.4: 32-bit ARM firmware, runs through QEMU.\n• Android 5.0–17: arm64 firmware and GSIs, run natively on the phone.\n\nFormats:\n• CWM/TWRP recovery ZIP (MIUI, CyanogenMod, ports, most custom ROMs);\n• Samsung: Odin .tar / .tar.md5 or a ZIP with AP_*.tar.md5;\n• Google factory images (.tgz / .zip);\n• system.img (ext4, sparse), TWRP backup system.ext4.win;\n• OTA with system.new.dat(.br) + system.transfer.list.\n\nBest if the archive contains boot.img: the service start order is taken from it.</string>
+    <string name="help_text">• Android 7.0–17 (API 24–37): arm64 firmware and GSIs, running natively on the phone.\n• Pure 32-bit firmware, 32-bit apps and 32-bit recovery are not supported.\n\nFormats:\n• CWM/TWRP recovery ZIP (MIUI, CyanogenMod, ports, most custom ROMs);\n• Samsung: Odin .tar / .tar.md5 or a ZIP with AP_*.tar.md5;\n• Google factory images (.tgz / .zip);\n• system.img (ext4, sparse), TWRP backup system.ext4.win;\n• OTA with system.new.dat(.br) + system.transfer.list.\n\nBest if the archive contains boot.img: the service start order is taken from it.</string>
     <string name="vs_screen">Guest screen</string>
     <string name="vs_screen_hint">A smaller screen makes the system faster.</string>
     <string name="vs_perf">Performance</string>

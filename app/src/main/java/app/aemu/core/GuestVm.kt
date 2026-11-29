@@ -24,6 +24,9 @@ private val N64_SKIP = setOf("audiod", "ATFWD-daemon", "imsqmidaemon", "loc_laun
  * звук, заглушки радио и накопителя), binderd, GL-мост и службы гостя в порядке загрузки Android.
  */
 class GuestVm(val ctx: Context, val img: GuestImage) {
+    // Keep this before every host service and Kernel64.forApi() property initializer.
+    init { FirmwareSupport.requireSupported(img.api) }
+
     enum class State { STOPPED, PREPARING, BOOTING, RUNNING, FAILED, STOPPING }
 
     val paths = VmPaths(ctx, img.id)

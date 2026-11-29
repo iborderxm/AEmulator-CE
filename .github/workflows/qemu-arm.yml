@@ -1,0 +1,102 @@
+name: Build qemu-arm
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-arm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Require an ARM64 runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          printf 'runner architecture: %s\n' "$arch"
+          if [ "$arch" != "aarch64" ]; then
+            printf '::error::qemu-arm must be built on aarch64; refusing to substitute another architecture\n' >&2
+            exit 1
+          fi
+
+      - name: Check out the selected source commit
+        # actions/checkout v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Build static qemu-arm and corresponding sources
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+          BUILD_RUN_ID: ${{ github.run_id }}
+          BUILD_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          chmod +x native/qemuarm/build-android.sh
+          sudo --preserve-env=SOURCE_COMMIT,BUILD_RUN_ID,BUILD_RUN_ATTEMPT \
+            "$PWD/native/qemuarm/build-android.sh"
+          sudo chown -R "$(id -u):$(id -g)" native/qemuarm/artifact
+
+      - name: Verify binary, hashes, licenses, and source archive
+        shell: bash
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+          EXPECTED_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          artifact="$PWD/native/qemuarm/artifact"
+          binary="$artifact/libqemu_arm.so"
+          sources="$artifact/qemu-arm-sources.tar.gz"
+          for required in \
+            "$binary" \
+            "$artifact/BUILD-MANIFEST.txt" \
+            "$artifact/dependencies.lock" \
+            "$artifact/SHA256SUMS" \
+            "$sources"; do
+            [ -s "$required" ] || { printf '::error::missing or empty artifact file: %s\n' "$required" >&2; exit 1; }
+          done
+          [ -n "$(find "$artifact/licenses" -type f -print -quit)" ] || {
+            printf '::error::the artifact contains no license texts\n' >&2
+            exit 1
+          }
+
+          python3 native/qemuarm/verify-elf.py "$binary"
+          version_output="$("$binary" --version)"
+          printf '%s\n' "$version_output"
+          printf '%s\n' "$version_output" | grep -F 'qemu-arm version 8.2.4' >/dev/null
+          grep -Fx -- '--static' "$artifact/configure-flags.txt"
+          grep -Fx -- '--target-list=arm-linux-user' "$artifact/configure-flags.txt"
+          grep -Fx "source_commit=$EXPECTED_COMMIT" "$artifact/BUILD-MANIFEST.txt"
+          grep -Fx "workflow_run_id=$EXPECTED_RUN_ID" "$artifact/BUILD-MANIFEST.txt"
+          (cd "$artifact" && sha256sum -c SHA256SUMS)
+          sha256sum "$binary" "$sources" "$artifact/BUILD-MANIFEST.txt"
+
+          tar -tzf "$sources" > "$RUNNER_TEMP/qemu-arm-source-contents.txt"
+          for required_entry in \
+            './build-android.sh' \
+            './build-inner.sh' \
+            './dependencies.lock' \
+            './inputs/qemu-8.2.4.tar.xz' \
+            './inputs/alpine-minirootfs-3.20.10-aarch64.tar.gz' \
+            './qemu-8.2.4/LICENSE'; do
+            grep -Fx "$required_entry" "$RUNNER_TEMP/qemu-arm-source-contents.txt" >/dev/null || {
+              printf '::error::source archive lacks %s\n' "$required_entry" >&2
+              exit 1
+            }
+          done
+          grep -F './inputs/packages/main/' "$RUNNER_TEMP/qemu-arm-source-contents.txt" >/dev/null
+          grep -F './alpine-sources/' "$RUNNER_TEMP/qemu-arm-source-contents.txt" >/dev/null
+          printf 'source archive entries: %s\n' "$(wc -l < "$RUNNER_TEMP/qemu-arm-source-contents.txt")"
+
+      - name: Upload qemu-arm verification artifact
+        # actions/upload-artifact v4.6.2
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qemu-arm-${{ github.sha }}-${{ github.run_id }}
+          path: native/qemuarm/artifact/
+          if-no-files-found: error
+          retention-days: 30

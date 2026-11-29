@@ -13,7 +13,7 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 ## 技术栈与构建
 
 - `compileSdk 36` / `minSdk 26` / `targetSdk 28`（targetSdk 28 是有意为之：guest 二进制需从应用数据目录执行，规避 W^X 限制）。
-- 仅支持 `arm64-v8a`，引擎为 N64；构建时 `packEngines` 会把 `app/src/main/assets/engines` 去重打包为 `assets/blobs/<sha1>` 与 `engines.idx`。
+- 仅支持 Android 7.0–17（API 24–37）的 `arm64-v8a` 固件，引擎为 N64；构建时 `packEngines` 会把 `app/src/main/assets/engines` 去重打包为 `assets/blobs/<sha1>` 与 `engines.idx`。
 - Gradle 8.14.2，JDK 21，Android SDK 36。
 - 变体：`standard`（`app.aemu`）、`clone`（`app.aemu.clone`）、`v0003`（`app.aemu.v0003`）。
 
@@ -44,7 +44,7 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 
 ## 不可违反的约束
 
-1. **只支持 arm64-v8a**。导入时拒绝其他 ABI；32 位应用在导入时按目录整体移除，纯 Java 应用保留。
+1. **只支持 Android 7.0–17（API 24–37）的 arm64-v8a 固件**。版本边界统一由 `FirmwareSupport` 判断；导入和包括 recovery 在内的启动入口都必须校验，启动时先拒绝越界镜像，再解析 kernel 或修改镜像树。导入时拒绝其他 ABI；32 位应用在导入时按目录整体移除，纯 Java 应用保留。
 2. **修改镜像树前必须确保客户机已停止**。裁剪、导出、删除都要先确认或持有 `ImageOperationLock`（跨进程文件锁，`ImageStore.kt`）。VM 启动、裁剪、导出、删除共用这把锁。
 3. **路径不得逃逸镜像根目录**。任何按归档路径落盘的代码都要做 canonical path 校验；遍历/删除时不得跟随符号链接跑到镜像外。
 4. **不要移除 `com.google.android.ext.shared` / `com.google.android.ext.services`**。它们提供共享库，移除后下次开机 `PackageManagerService` 会报 `Missing required shared library`，镜像无法启动。它们在 `AppTrim` 中属于关键包，不显示、不可删除，也不在 Google 组件组内。

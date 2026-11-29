@@ -19,7 +19,7 @@
 
 文件系统：ext4、EROFS（含多设备）、YAFFS2、FAT/RFS、sparse。
 
-仅支持 arm64-v8a（64 位 ARM）固件；32 位固件、32 位应用和 32 位 recovery 均不受支持。
+仅支持 Android 7.0–17（API 24–37）的 arm64-v8a（64 位 ARM）固件；超出该版本范围，以及纯 32 位固件、32 位应用和 32 位 recovery，均不受支持。
 
 ## 安装
 

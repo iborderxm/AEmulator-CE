@@ -1,0 +1,73 @@
+name: qemu-arm bootstrap (generate dependencies.lock)
+
+# One-time, manual bootstrap that generates native/qemuarm/dependencies.lock by
+# discovering the exact Alpine package set on a real aarch64 runner. Run this
+# ONCE (or whenever the Alpine baseline is bumped), review the generated
+# dependencies.lock, commit it, then use the pinned "qemu-arm" workflow for all
+# reproducible builds. This workflow is intentionally NOT triggered by pushes or
+# releases, and it never commits or signs anything.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qemu-arm-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  bootstrap:
+    name: Generate dependencies.lock and build qemu-arm
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Require an ARM64 runner
+        run: |
+          test "$(uname -m)" = "aarch64" || { echo "runner arch $(uname -m) is not aarch64" >&2; exit 1; }
+
+      - name: Check out the selected source commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: "Bootstrap: generate dependencies.lock, build static qemu-arm, collect sources"
+        run: |
+          set -euo pipefail
+          sudo --preserve-env=GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT \
+            env OUT="${{ github.workspace }}/out/qemu-arm-bootstrap" \
+                BUILD_RUN_ID="${{ github.run_id }}" \
+                BUILD_RUN_ATTEMPT="${{ github.run_attempt }}" \
+                SOURCE_COMMIT="${{ github.sha }}" \
+                "${{ github.workspace }}/native/qemuarm/build-bootstrap.sh"
+
+      - name: Verify the generated lock and the static binary
+        run: |
+          set -euo pipefail
+          artifact="${{ github.workspace }}/out/qemu-arm-bootstrap"
+          test -f "$artifact/dependencies.lock" || { echo "missing dependencies.lock" >&2; exit 1; }
+          test -f "$artifact/libqemu_arm.so" || { echo "missing libqemu_arm.so" >&2; exit 1; }
+          echo "--- dependencies.lock header ---"
+          grep -E '^(QEMU_VERSION|ALPINE_ROOTFS|PACKAGE_COUNT|APORTS_REPOSITORY)=' "$artifact/dependencies.lock"
+          echo "--- package lines ---"
+          grep -c '^P	' "$artifact/dependencies.lock"
+          echo "--- binary ---"
+          python3 "$artifact/verify-elf.py" "$artifact/libqemu_arm.so"
+          chmod +x "$artifact/libqemu_arm.so"
+          "$artifact/libqemu_arm.so" --version
+
+      - name: Upload bootstrap artifact (review dependencies.lock before committing)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qemu-arm-bootstrap
+          path: |
+            out/qemu-arm-bootstrap/libqemu_arm.so
+            out/qemu-arm-bootstrap/BUILD-MANIFEST.txt
+            out/qemu-arm-bootstrap/dependencies.lock
+            out/qemu-arm-bootstrap/licenses/
+            out/qemu-arm-bootstrap/qemu-8.2.4-sources/
+            out/qemu-arm-bootstrap/alpine-sources/
+          if-no-files-found: error
+          retention-days: 30

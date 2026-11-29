@@ -5,12 +5,14 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.aemu.R
 import app.aemu.core.ExportCancelled
 import app.aemu.core.FirmwareExport
 import app.aemu.core.FirmwareFolder
 import app.aemu.core.GuestImage
 import app.aemu.core.ImageOperationLock
 import app.aemu.core.ImageStore
+import app.aemu.core.UnsupportedFirmwareException
 import app.aemu.core.VmPaths
 import app.aemu.core.VmSettings
 import app.aemu.core.trim.AppTrim
@@ -125,7 +127,12 @@ class LibraryModel(app: Application) : AndroidViewModel(app) {
                 if (img != raw) ImageStore.save(ctx, img)
                 _import.value = _import.value.copy(active = false, done = img, step = "Done", progress = 1f)
             } catch (t: Throwable) {
-                _import.value = _import.value.copy(active = false, error = readableError(t.message ?: t.toString()))
+                val message = when (t) {
+                    is UnsupportedFirmwareException -> if (t.api > 0) ctx.getString(R.string.unsupported_firmware_api, t.api)
+                        else ctx.getString(R.string.unsupported_firmware_unknown)
+                    else -> readableError(t.message ?: t.toString())
+                }
+                _import.value = _import.value.copy(active = false, error = message)
             } finally {
                 importer = null
                 refresh()

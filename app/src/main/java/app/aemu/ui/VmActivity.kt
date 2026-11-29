@@ -124,6 +124,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.aemu.core.FirmwareSupport
 import app.aemu.core.GuestLog
 import app.aemu.core.GuestVm
 import app.aemu.core.ImageStore
@@ -170,6 +171,12 @@ class VmActivity : ComponentActivity() {
         val img = ((if (id != null) ImageStore.get(this, id) else null) ?: cur?.img)
             ?.let { if (cur?.img?.id == it.id) it else app.aemu.importer.Analyzer.refresh(this, it).effective() }
         if (img == null) { finish(); return }
+        if (!FirmwareSupport.isSupported(img.api)) {
+            Toast.makeText(this, if (img.api > 0) getString(R.string.unsupported_firmware_api, img.api)
+                else getString(R.string.unsupported_firmware_unknown), Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         if (cur != null && cur.img.id != img.id && cur.state != GuestVm.State.STOPPED) {
             // в процессе уже живёт другая машина — её надо сначала остановить
             cur.stop()
