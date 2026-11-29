@@ -60,7 +60,21 @@ public class NetStub extends NetworkAgent {
         // vendors' additions to ConnectivityService before they are set up (MIUI 10: "WifiAssistant not
         // initialized", and system_server is gone), so the network is registered once the boot has completed.
         Method prop = Class.forName("android.os.SystemProperties").getMethod("get", String.class);
-        for (int i = 0; i < 300 && !"1".equals(prop.invoke(null, "sys.boot_completed")); i++) Thread.sleep(500);
+        // A slow first boot (no usable dex2oat) easily outlives the old 150 s cap, and registering before
+        // PHASE_SYSTEM_SERVICES_READY reaches ConnectivityService before IpConnectivityMetrics has published
+        // its LocalServices logger ("no IpConnectivityMetrics service", system_server dies). So: wait for the
+        // boot, and if it does not finish, wait for the framework's own readiness marker instead of registering.
+        boolean booted = false;
+        for (int i = 0; i < 1200 && !(booted = "1".equals(prop.invoke(null, "sys.boot_completed"))); i++) Thread.sleep(500);
+        if (!booted) {
+            // 9+ publishes "connmetrics" at the same phase that sets LocalServices up
+            IBinder ready = null;
+            for (int i = 0; i < 600 && (ready = (IBinder) get.invoke(null, "connmetrics")) == null; i++) Thread.sleep(500);
+            if (ready == null) {
+                System.out.println("aemu-net: система не готова — сеть не регистрируем");
+                return;
+            }
+        }
         // Службы Ethernet запускаются раньше connectivity: раз её нет сейчас, прошивка её не заводит вовсе. На все
         // вызовы заглушка отвечает «без исключения» и пустым ответом (null, false, 0).
         if (ethernet && get.invoke(null, "ethernet") == null) {

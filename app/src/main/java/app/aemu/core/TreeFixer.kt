@@ -751,31 +751,68 @@ class TreeFixer(
      * @2.0-impl.so in the linker's vendor namespace. That library asks for libhidltransport.so, which the linker looks
      * for in the vendor namespace only (/vendor/lib64), while 10+ keeps the library (an empty stub there, the real code
      * is in libhidlbase) on the system side. A vendor side without its own copy (the AOSP emulator image's) makes the
-     * load fail: SurfaceFlinger aborts with "gralloc-mapper is missing" and the guest never starts. The system's copy is
-     * the same LLNDK stub and can be loaded from the vendor directory.
+     * load fail: SurfaceFlinger aborts with "gralloc-mapper is missing" and the guest never starts.
+     *
+     * The HIDL stack also needs libc++ and libhidlbase/libutils/libbase/libcutils next to it: the 9 build of
+     * libhidltransport.so asks for libc++.so, and a vendor namespace without it fails to link every HIDL service
+     * ("cannot locate symbol _ZNSt3__112basic_string...", so the power HAL never starts and PowerManagerService waits
+     * for it forever during the boot). The VNDK's copies are the ABI the vendor side of that release is compiled
+     * against, so vndk-sp-<ro.vndk.version> is preferred over the unversioned /system/lib64 ones.
      */
     private fun vendorHidlTransport() = runCatching {
         val hw = File(root, "vendor/lib64/hw")
         if (!hw.list().orEmpty().any { it.startsWith("android.hardware.graphics.mapper@") && it.endsWith("-impl.so") }) return@runCatching
-        for (name in listOf("libhidltransport.so", "libhwbinder.so")) {
+        val lib64 = File(root, "system/lib64")
+        // 10+ images carry a VNDK namespace of their own (kernel.ownVndkDir): copies in vendor/lib64 would shadow
+        // it and their HALs die in the linker, so libc++ and the HIDL runtime are only filled in for a vendor
+        // without one (the 8.1 side of the 9-era engine).
+        val vndk = if (kernel.ownVndkDir == null) vndkSpDir(lib64) else null
+        val hidl = listOf("libhidltransport.so", "libhwbinder.so")
+        val names = hidl + if (vndk != null) listOf("libc++.so", "libhidlbase.so", "libutils.so", "libbase.so",
+            "libcutils.so", "libbacktrace.so", "libunwind.so", "liblzma.so") else emptyList()
+        for (name in names) {
             val vendor = File(root, "vendor/lib64/$name")
-            val system = File(root, "system/lib64/$name")
-            if (vendor.exists() || !system.isFile) continue
+            val system = File(lib64, name)
+            val vndkCopy = vndk?.let { File(it, name) }?.takeIf { it.isFile }
+            // an older run of this fix copied the system's build in here: replace it with the VNDK's own ABI
+            val stale = vndkCopy != null && system.isFile && sameContent(vendor, system)
+            if (vendor.exists() && !stale) continue
+            val src = (if (stale) vndkCopy else vndkCopy ?: system.takeIf { it.isFile }) ?: continue
             vendor.parentFile?.mkdirs()
-            system.inputStream().use { i -> vendor.outputStream().use { o -> i.copyTo(o) } }
+            src.inputStream().use { i -> vendor.outputStream().use { o -> i.copyTo(o) } }
             vendor.setReadable(true, false)
-            log("vendor/lib64/$name: the system's copy (the mapper HAL is loaded in the vendor namespace)")
+            log("vendor/lib64/$name: ${src.parentFile?.name ?: "system"}'s copy (the mapper HAL is loaded in the vendor namespace)")
         }
     }.onFailure { log("vendor hidl transport: $it") }
 
-    private fun sameContent(asset: String, f: File): Boolean = runCatching {
-        fun crc(i: java.io.InputStream): Long {
-            val c = java.util.zip.CRC32(); val b = ByteArray(1 shl 16)
-            while (true) { val n = i.read(b); if (n < 0) break; c.update(b, 0, n) }
-            return c.value
+    /** Exact ro.vndk.version match, else the unversioned current-release vndk-sp (not an older vndk-sp-N). */
+    private fun vndkSpDir(lib64: File): File? {
+        val dirs = lib64.listFiles().orEmpty().filter { it.isDirectory && it.name.startsWith("vndk-sp-") }
+        var want: String? = null
+        for (n in listOf("system/build.prop", "vendor/build.prop", "vendor/default.prop")) {
+            want = runCatching { PropArea.parseProps(File(root, n).readText())["ro.vndk.version"] }.getOrNull()
+            if (want != null) break
         }
-        EngineAssets.open(ctx, asset).use { crc(it) } == f.inputStream().use { crc(it) }
+        // a system-only image carries no ro.vndk.version: use the one GuestVm injects for this release
+        if (want == null) want = kernel.propDefaults["ro.vndk.version"]
+        return dirs.firstOrNull { it.name == "vndk-sp-$want" }
+            ?: File(lib64, "vndk-sp").takeIf { it.isDirectory }
+    }
+
+    private fun sameContent(asset: String, f: File): Boolean = runCatching {
+        EngineAssets.open(ctx, asset).use { crcOf(it) } == f.inputStream().use { crcOf(it) }
     }.getOrDefault(false)
+
+    private fun sameContent(a: File, b: File): Boolean = runCatching {
+        a.isFile && b.isFile && a.length() == b.length() &&
+            a.inputStream().use { crcOf(it) } == b.inputStream().use { crcOf(it) }
+    }.getOrDefault(false)
+
+    private fun crcOf(i: java.io.InputStream): Long {
+        val c = java.util.zip.CRC32(); val b = ByteArray(1 shl 16)
+        while (true) { val n = i.read(b); if (n < 0) break; c.update(b, 0, n) }
+        return c.value
+    }
 
     /** Пустые таблицы xt_qtaguid, на которые гостевая прослойка подменяет /proc/net/xt_qtaguid/… */
     /**
