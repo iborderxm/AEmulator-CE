@@ -114,7 +114,9 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         askPermissions()
-        handleView(intent)
+        // The launch intent stays attached to the activity: replaying it on a configuration change would
+        // import the same archive (or start the same machine) again for every rotation.
+        if (savedInstanceState == null) handleView(intent)
         setContent { AemuTheme { Library(model) } }
     }
 
@@ -175,7 +177,16 @@ private fun exportLogsFor(ctx: Context, img: app.aemu.core.GuestImage) {
 fun Library(model: LibraryModel) {
     val images by model.images.collectAsState()
     val imp by model.import.collectAsState()
+    val trimState by model.trim.collectAsState()
+    val exportState by model.export.collectAsState()
+    val notice by model.notice.collectAsState()
     val ctx = LocalContext.current
+    LaunchedEffect(notice) {
+        notice?.let {
+            android.widget.Toast.makeText(ctx, it, android.widget.Toast.LENGTH_LONG).show()
+            model.clearNotice()
+        }
+    }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { model.import(it) } }
     var settingsFor by remember { mutableStateOf<GuestImage?>(null) }
     var deleteFor by remember { mutableStateOf<GuestImage?>(null) }
@@ -266,6 +277,14 @@ fun Library(model: LibraryModel) {
                     onRename = { renameFor = img },
                     onNewMachine = { containerFrom = img },
                     onExportLogs = { exportLogsFor(ctx, img) },
+                    onExportFirmware = {
+                        if (model.vmRunning(img)) android.widget.Toast.makeText(ctx, R.string.reset_running, android.widget.Toast.LENGTH_LONG).show()
+                        else model.openExport(img)
+                    },
+                    onTrim = {
+                        if (model.vmRunning(img)) android.widget.Toast.makeText(ctx, R.string.reset_running, android.widget.Toast.LENGTH_LONG).show()
+                        else model.openTrim(img)
+                    },
                     onReset = { resetFor = img },
                     onDelete = { deleteFor = img },
                 )
@@ -320,6 +339,12 @@ AlertDialog(
         onNewMachine = { library = false; containerFrom = it })
     containerFrom?.let { src -> ContainerDialog(src, images, onDismiss = { containerFrom = null },
         onCreate = { from, name, copy, settings -> containerFrom = null; model.clone(from, name, copy, settings) }) }
+    trimState.imageId.takeIf { trimState.open }?.let { id ->
+        images.firstOrNull { it.id == id }?.let { img -> TrimDialog(img, model, onDismiss = model::closeTrim) }
+    }
+    exportState.imageId.takeIf { exportState.open }?.let { id ->
+        images.firstOrNull { it.id == id }?.let { img -> ExportDialog(img, model, onDismiss = model::closeExport) }
+    }
 
     UpdateDialog(
         state = updateState,

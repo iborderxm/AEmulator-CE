@@ -526,7 +526,7 @@ class Importer(
             if (n.isEmpty()) continue
             val base = n.substringAfterLast('/')
             // дерево rootfs целиком (system/, data/, dev/, …)
-            if (fullRoot == null && (n == "system" || n.startsWith("system/") || n.startsWith("init.rc") || n.startsWith("default.prop"))) fullRoot = true
+            if (fullRoot == null && (ROOT_TREE.matches(n) || n.startsWith("init.rc") || n.startsWith("default.prop"))) fullRoot = true
             when {
                 (base.matches(SYSTEM_IMAGE) || base.matches(Regex("(?i)(system\\.img(\\.ext4)?|factoryfs\\.(img|rfs)|super\\.img)\\.lz4"))) && e.isFile -> {
                     if (under != null && !base.endsWith(".lz4", true)) {
@@ -555,7 +555,12 @@ class Importer(
                 base.lowercase().endsWith(".zip") && e.isFile && e.size > 20_000_000 -> {
                     handleNestedZip(spill(tar.nonClosing(), base), base, depth)
                 }
-                n.matches(Regex("^(system|data|dev|sbin|vendor|etc)(/.*)?$")) || n.matches(Regex("^[^/]+\\.rc$")) || n == "default.prop" || n.startsWith("dhd.") -> {
+                fullRoot == true || ROOT_TREE.matches(n) || n.matches(Regex("^[^/]+\\.rc$")) || n == "default.prop" || n.startsWith("dhd.") -> {
+                    // FirmwareExport writes system first, then every other root entry. Do not silently drop
+                    // partitions added by newer Android releases merely because this whitelist predates them.
+                    val rootPath = root.canonicalPath
+                    val targetPath = File(root, n).canonicalPath
+                    if (targetPath != rootPath && !targetPath.startsWith(rootPath + File.separator)) continue
                     // файлы корня (рамдиск, dhd.*) берём, только если архив — целое дерево rootfs
                     if (fullRoot != true && !n.startsWith("system") && !(n.startsWith("dhd.") || n.endsWith(".rc") || n == "default.prop" || n.startsWith("sbin"))) continue
                     when {
@@ -976,6 +981,8 @@ class Importer(
     }
 
     companion object {
+        /** rootfs directories that FirmwareExport writes back, including partitions moved out of /system */
+        private val ROOT_TREE = Regex("^(system|data|dev|sbin|vendor|etc|product|system_ext|odm|oem|apex|mi_ext|my_[a-z]+|vgc|prism|optics)(/.*)?$")
         /** partition images other than system inside a tar (taken after system, which SYSTEM_IMAGE catches first) */
         private val PART_IMAGE = Regex("(?i)(vendor|product|odm|prism|optics)\\.img(\\.ext4)?(\\.lz4)?")
         /** system partition images by name (ext4/sparse, Samsung RFS, YAFFS2 dumps, super.img of 10+, erofs) */

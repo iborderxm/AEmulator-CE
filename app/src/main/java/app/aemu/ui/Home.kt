@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
@@ -108,6 +109,8 @@ fun MachineCard(
     onRename: () -> Unit,
     onNewMachine: () -> Unit,
     onExportLogs: () -> Unit,
+    onExportFirmware: () -> Unit,
+    onTrim: () -> Unit,
     onReset: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -141,6 +144,10 @@ fun MachineCard(
                         onClick = { menu = false; onNewMachine() })
                     DropdownMenuItem(text = { Text(stringResource(R.string.m_export_logs)) }, leadingIcon = { Icon(Icons.Rounded.Description, null) },
                         onClick = { menu = false; onExportLogs() })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.m_export_firmware)) }, leadingIcon = { Icon(Icons.Rounded.Archive, null) },
+                        onClick = { menu = false; onExportFirmware() })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.trim_title)) }, leadingIcon = { Icon(Icons.Rounded.Inventory2, null) },
+                        onClick = { menu = false; onTrim() })
                     HorizontalDivider()
                     DropdownMenuItem(text = { Text(stringResource(R.string.reset_data)) }, leadingIcon = { Icon(Icons.Rounded.RestartAlt, null) },
                         onClick = { menu = false; onReset() })

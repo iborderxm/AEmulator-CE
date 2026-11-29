@@ -134,6 +134,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
     private val lazyStarts = HashMap<String, Int>()
     private val pgids = LinkedHashSet<Int>()
     @Volatile private var stopping = false
+    private var operationLock: ImageOperationLock? = null
 
     // ------------------------------------------------------------------ загрузка
 
@@ -146,11 +147,19 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             require(img.abi == "arm64-v8a") {
                 "This image (${img.abi}) is not supported: only 64-bit ARM firmware can boot"
             }
+            operationLock = ImageOperationLock(paths)
+            if (operationLock?.tryAcquire() != true) {
+                operationLock?.close()
+                operationLock = null
+                error(ctx.getString(app.aemu.R.string.image_busy))
+            }
             if (recoveryMode) doRecovery() else doBoot()
         } catch (t: Throwable) {
             failure = t.message ?: t.toString()
             log("✖ boot aborted: $failure")
             setState(State.FAILED)
+            operationLock?.close()
+            operationLock = null
         }
     }
 
@@ -1224,6 +1233,8 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         Keeper.release(ctx)
         runCatching { File(paths.bin, "alive").delete() }
         setState(State.STOPPED)
+        operationLock?.close()
+        operationLock = null
     }
 
     private fun killAll() {

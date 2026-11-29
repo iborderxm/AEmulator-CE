@@ -1,6 +1,7 @@
 package app.aemu.core
 
 import android.content.Context
+import android.os.Environment
 import android.system.Os
 import org.json.JSONObject
 import java.io.File
@@ -29,6 +30,39 @@ class VmPaths(val ctx: Context, val id: String) {
     fun log(name: String) = File(bin, "$name.log")
 
     fun nativeBin(name: String): File = File(ctx.applicationInfo.nativeLibraryDir, name)
+}
+
+/**
+ * A per-image, cross-process lock. The main process holds it while exporting or cropping; the :vm process
+ * holds it for the whole guest lifetime. Keeping the channel open is what owns the lock: process death
+ * releases it automatically, unlike a marker file that could go stale.
+ */
+class ImageOperationLock(private val paths: VmPaths) : java.io.Closeable {
+    private var channel: java.nio.channels.FileChannel? = null
+    private var lock: java.nio.channels.FileLock? = null
+
+    @Synchronized
+    fun tryAcquire(): Boolean {
+        if (lock?.isValid == true) return true
+        paths.bin.mkdirs()
+        val c = runCatching { java.io.RandomAccessFile(File(paths.bin, "operation.lock"), "rw").channel }.getOrNull() ?: return false
+        val l = runCatching { c.tryLock() }.getOrNull()
+        if (l == null) {
+            runCatching { c.close() }
+            return false
+        }
+        channel = c
+        lock = l
+        return true
+    }
+
+    @Synchronized
+    override fun close() {
+        runCatching { lock?.release() }
+        runCatching { channel?.close() }
+        lock = null
+        channel = null
+    }
 }
 
 object ImageStore {
@@ -61,9 +95,49 @@ object ImageStore {
         }
     }
 
-    /** Удаляет каталог образа, не проходя по символьным ссылкам наружу. */
+    /**
+     * Removes the image together with its memory-card folder (AEmulatorCE/<name> (<id>), or the fallback
+     * sdcard-<id>), then deletes card folders left behind by images removed earlier.
+     */
     fun delete(ctx: Context, id: String) {
-        wipe(VmPaths(ctx, id).dir)
+        val paths = VmPaths(ctx, id)
+        val cards = ArrayList<File>()
+        runCatching { File(paths.bin, "sdcard.path").readText().trim() }.getOrNull()
+            ?.takeIf { it.isNotEmpty() }?.let { cards += File(it) }
+        cards += ownSdcardDirs(ctx, id)
+        wipe(paths.dir)
+        cards.distinct().forEach { wipe(it) }
+        pruneSdcards(ctx)
+    }
+
+    /** Memory-card folders of one image: the shared one and the app-private fallbacks. */
+    private fun ownSdcardDirs(ctx: Context, id: String): List<File> {
+        val out = ArrayList<File>()
+        val home = File(Environment.getExternalStorageDirectory(), FirmwareFolder.HOME)
+        home.listFiles()?.forEach { d -> if (d.isDirectory && d.name.endsWith(" ($id)")) out += d }
+        ctx.getExternalFilesDir(null)?.let { dir -> File(dir, "sdcard-$id").takeIf { it.exists() }?.let { out += it } }
+        File(ctx.filesDir, "sdcard-$id").takeIf { it.exists() }?.let { out += it }
+        return out
+    }
+
+    /** Deletes card folders whose image is gone. Only folders created by [Sdcard] carry the README marker. */
+    private fun pruneSdcards(ctx: Context) {
+        val live = imagesDir(ctx).listFiles()?.map { it.name }?.toSet().orEmpty()
+        val tagged = Regex("^.*\\(([a-z0-9]{6})\\)$")
+        val home = File(Environment.getExternalStorageDirectory(), FirmwareFolder.HOME)
+        home.listFiles()?.forEach { d ->
+            if (!d.isDirectory || !File(d, "README-AEmulator.txt").isFile) return@forEach
+            val id = tagged.matchEntire(d.name)?.groupValues?.get(1) ?: return@forEach
+            if (id !in live) wipe(d)
+        }
+        fun pruneNamed(dir: File?) {
+            dir?.listFiles()?.forEach { d ->
+                if (!d.isDirectory || !d.name.startsWith("sdcard-")) return@forEach
+                if (d.name.removePrefix("sdcard-") !in live) wipe(d)
+            }
+        }
+        pruneNamed(ctx.getExternalFilesDir(null))
+        pruneNamed(ctx.filesDir)
     }
 
     /**

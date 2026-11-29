@@ -4,6 +4,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.system.Os
 import android.system.OsConstants
+import app.aemu.core.trim.AppTrim
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -96,47 +97,17 @@ class TreeFixer(
      */
     private fun remove32BitApps() {
         var n = 0
-        for (rel in listOf("system/app", "system/priv-app", "system/product/app", "system/product/priv-app",
-            "system/system_ext/app", "system/system_ext/priv-app", "product/app", "product/priv-app",
-            "system_ext/app", "system_ext/priv-app", "vendor/app", "vendor/priv-app", "odm/app", "odm/priv-app")) {
-            for (app in File(root, rel).listFiles().orEmpty()) {
-                val apks = if (app.isDirectory) app.walkTopDown().filter { it.isFile && it.name.endsWith(".apk") }.toList()
-                    else if (app.name.endsWith(".apk")) listOf(app) else emptyList()
-                if (apks.isEmpty()) continue
-                var arm64 = false
-                var native = false
-                for (apk in apks) {
-                    val (a64, libs) = apkAbis(apk)
-                    if (a64) { arm64 = true; break }
-                    if (libs) native = true
-                }
-                // (a base APK of its own without libraries but a split with 32-bit ones: the package has native code
-                // and none of it for arm64, so the whole directory goes)
-                if (arm64 || !native) continue
-                val path = app.relativeTo(root).path
-                if (app.deleteRecursively()) {
-                    n++
-                    log("32-bit only: /$path removed")
-                }
+        for (app in AppTrim.entries(root)) {
+            val apks = AppTrim.apksOf(app)
+            if (apks.isEmpty() || !AppTrim.isOnly32(apks)) continue
+            val path = runCatching { app.relativeTo(root).path }.getOrDefault(app.name)
+            if (app.deleteRecursively()) {
+                n++
+                log("32-bit only: /$path removed")
             }
         }
         if (n > 0) log("32-bit only apps removed: $n")
     }
-
-    /** (has arm64 libraries, has native libraries of any ABI) of an APK, read from the names in its archive */
-    private fun apkAbis(apk: File): Pair<Boolean, Boolean> = runCatching {
-        java.util.zip.ZipFile(apk).use { zip ->
-            var arm64 = false
-            var native = false
-            for (e in zip.entries()) {
-                val name = e.name
-                if (!name.startsWith("lib/")) continue
-                native = true
-                if (name.startsWith("lib/arm64-v8a/")) { arm64 = true; break }
-            }
-            arm64 to native
-        }
-    }.getOrDefault(false to false)
 
     // ---------------------------------------------------------------- перед каждым запуском
 
