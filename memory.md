@@ -103,6 +103,9 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - **2026-11-29**：修复 Activity 重建重放启动 Intent 导致的重复导入（`savedInstanceState` 守卫）。
 - **2026-11-29**：新增 [AGENTS.md](AGENTS.md) 与本文件；代码改动已提交于 `53d44a3`（分支 `no32`）。
 - **2026-11-29**：修复 Android 12（API 31）默认 `ro.vndk.version` 误设为 32 导致 `linkerconfig` 崩溃、镜像无法启动的问题；改为 31 后 `arsib6` 在 19 秒内完成启动。
+- **2026-11-29**：三镜像启动耗时实测：API 31 约 17–19 秒、API 30 约 20 秒、API 25（Google SDK arm64）稳定 45 秒。API 25 的 30 秒差值是 `WindowManagerService` 的启动超时：guest 系统日志依次出现 `App freeze timeout expired.` 与 `***** BOOT TIMEOUT: forcing display enabled`，之后才 `Finishing user boot 0` / `BOOT_COMPLETE`；等待期间 guest `surfaceflinger` 持续占满约 2 个核。该系统日志在 `<镜像>/root/dev/log/system`（`system`/`radio` 缓冲区落盘，`main` 是符号链接）。已导入镜像的属性来自 `<镜像>/props.base` 二进制属性区，改 `system/build.prop` 不影响开机属性（实测条目数不变）。
+- **2026-11-29**：服务计划改为“只启动 vendor manifest 声明的 HAL”（`InitPlan.halDecls`/`halWanted`）：本地安装的 `vendor/etc/vintf/manifest.xml` 是框架唯一会等待的清单，清单外 `/vendor/bin/hw` 程序不再启动——同 HAL 更高版本的重复实现、未声明硬件的 HAL、HIDL/AIDL 格式不符、声明为 passthrough 的 HAL 都跳过，`android.hardware.gnss` 例外保留。实测 kptmnx（API 30）启动 20 s → 16–17 s，HAL 崩溃日志 54 条 → 0；arsib6 17 s、9fr9k6 47 s 不变。每次启动在 `run/aemu.log` 写一行 `vendor HALs not in the manifest, not started: …` 便于排查。
+- **2026-11-29**：默认关闭开机动画与系统动画：`GuestVm.prepare` 对全部固件注入 `debug.sf.nobootanimation=1`（`later.putIfAbsent`，镜像自己声明则不覆盖；A7_1 档案里的单独设置已移除）；`afterBoot` 再用 `settings put` 把 `window/transition/animator_duration_scale` 置 0（API ≤16 写 system 命名空间，17+ 写 global），写入镜像设置库后持久生效。API 25 的 30 秒 WMS `BOOT_TIMEOUT` 随之消失。实测 kptmnx 17 s、arsib6 17 s、9fr9k6 17 s，`getprop debug.sf.nobootanimation`=1、三个 scale 均为 0，桌面显示正常。
 
 ## 7. 待办
 

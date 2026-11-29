@@ -43,6 +43,9 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
     /** Times of the zygote crashes: a system that keeps dying is stopped instead of being restarted forever. */
     private val zygoteCrashes = ArrayDeque<Long>()
 
+    /** the same list of HALs set aside is reported by each rebuild of the plan: kept to say it once */
+    @Volatile private var servicePlanLogged: String? = null
+
     /**
      * The services to start, read from the firmware's init.rc at every boot: the list stored at import was made by the
      * rules of the version that imported it, and fixes to those rules must reach firmware imported earlier.
@@ -58,7 +61,10 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             listOf("system/etc/init", "vendor/etc/init").flatMap { d -> File(root, d).listFiles()?.filter { it.name.endsWith(".rc") }?.sortedBy { it.name } ?: emptyList() } +
             // 11+: a module's services are declared inside the module (the software codec service)
             (File(root, "apex").listFiles()?.sortedBy { it.name }?.flatMap { m -> File(m, "etc").listFiles()?.filter { it.isFile && it.name.endsWith(".rc") }?.sortedBy { it.name } ?: emptyList() } ?: emptyList())
-        InitPlan.plan(InitPlan.parse(rcFiles, props), img.api, root).takeIf { p -> p.any { it.name == "zygote" } }
+        InitPlan.plan(InitPlan.parse(rcFiles, props), img.api, root) { m ->
+            // the plan is rebuilt for each phase of the boot: the same list of HALs set aside is worth saying once
+            if (m != servicePlanLogged) { servicePlanLogged = m; log(m) }
+        }.takeIf { p -> p.any { it.name == "zygote" } }
     }.getOrNull() ?: img.services.ifEmpty { InitPlan.fallback(img, paths.root) }
     private var zygoteRestarts = 0
         private set
@@ -486,6 +492,10 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         kernel.propDefaults.forEach { (k, v) ->
             if (!(vndkLessVendor && k == "ro.vndk.version")) later.putIfAbsent(k, v)
         }
+        // No boot animation on any firmware. The frame of its window is what some window managers wait for without
+        // an answer and give up only on their 30 s timeout (measured on the API 25 SDK image: 45-47 s -> 16 s); on
+        // newer images it is a few seconds of frames through the GL bridge for nothing.
+        later.putIfAbsent("debug.sf.nobootanimation", "1")
         if (kernel.derivedIdentity) deriveIdentity(later)
         // Without Treble's own check (it needs SELinux), system_server of 12 compares the partitions' fingerprints
         // and shows "There's an internal problem with your device" when the vendor's is of another build - which it
@@ -984,7 +994,6 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
                 clientComposition()
             }
         }.start()
-        r.run(listOf("/system/bin/sh", "-c", "export PATH=/system/bin:/system/xbin:\$PATH; svc power stayon true"), 60_000)
         if (kernel.webViewSingleProcess)
             runCatching { guestShell("cmd webviewupdate disable-multiprocess", 30_000) }
         TreeFixer(ctx, paths, img, ::log).noScreenSleep()
@@ -992,6 +1001,13 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         if (img.api >= 24) runCatching { enableHome() }.onFailure { log("home screen check failed: $it") }
         val spent = bootDoneAt - bootAt
         ImageStore.update(ctx, img.id) { cur -> cur.copy(lastBootMs = spent, bootCount = cur.bootCount + 1) }
+        // System animations are off by default too: every frame the guest draws goes through the GL bridge, and a
+        // transition or an animator is a full-screen copy for nothing. (up to 4.1 these live in the system namespace)
+        val ns = if (img.api <= 16) "system" else "global"
+        r.run(listOf("/system/bin/sh", "-c",
+            "export PATH=/system/bin:/system/xbin:\$PATH; svc power stayon true; " +
+                "settings put $ns window_animation_scale 0; settings put $ns transition_animation_scale 0; " +
+                "settings put $ns animator_duration_scale 0"), 60_000)
     }
 
     /**

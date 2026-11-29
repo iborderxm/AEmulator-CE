@@ -128,8 +128,76 @@ object InitPlan {
         Rule("zygote_secondary", minApi = 21),
     )
 
+    /**
+     * The HALs the vendor manifest promises. The engine installs its own manifest (the vendor side may belong to
+     * someone else's device), and surfaceflinger, keystore and system_server wait for exactly those without a
+     * timeout. Every other program under /vendor/bin/hw serves a HAL nothing asks for: it either duplicates a HAL
+     * at a version the manifest does not name, or drives hardware this emulator has none of. Such a program is
+     * not started at all: on vendor images a dozen of them abort at once and the watchdog starts each three more
+     * times (the boot log of an API 30 AOSP image: 8 services, 4 attempts each).
+     */
+    private data class HalDecl(val name: String, val format: String, val version: Int?, val passthrough: Boolean)
+
+    private data class HalId(val name: String, val version: Int?, val aidl: Boolean)
+
+    private fun verInt(s: String?): Int? = s?.split('.')?.mapNotNull { it.toIntOrNull() }?.let {
+        if (it.isEmpty()) null else it[0] * 100 + (it.getOrNull(1) ?: 0)
+    }
+
+    private fun halDecls(root: File): List<HalDecl> {
+        val files = listOf(
+            File(root, "vendor/etc/vintf/manifest.xml"),
+            File(root, "vendor/manifest.xml"),
+        ).filter { it.isFile } +
+            // (up to 9 the board's fragments stay next to the engine's manifest, and 13+ keeps the odm ones: a HAL
+            //  declared there is still one the framework waits for)
+            listOf("vendor/etc/vintf/manifest", "odm/etc/vintf/manifest").flatMap { d ->
+                File(root, d).listFiles()?.filter { it.isFile && it.name.endsWith(".xml") }.orEmpty()
+            }
+        if (files.isEmpty()) return emptyList()
+        return files.flatMap { f ->
+            val text = runCatching { f.readText() }.getOrNull() ?: return@flatMap emptyList<HalDecl>()
+            Regex("""<hal\b([^>]*)>(.*?)</hal>""", RegexOption.DOT_MATCHES_ALL).findAll(text).mapNotNull { m ->
+                val body = m.groupValues[2]
+                val name = Regex("""<name>\s*([^<\s]+)\s*</name>""").find(body)?.groupValues?.get(1) ?: return@mapNotNull null
+                val format = Regex("""format\s*=\s*"([a-z]+)"""").find(m.groupValues[1])?.groupValues?.get(1) ?: "hidl"
+                val version = verInt(Regex("""<version>\s*([0-9.]+)\s*</version>""").find(body)?.groupValues?.get(1))
+                val transport = Regex("""<transport[^>]*>\s*([a-z]+)\s*</transport>""").find(body)?.groupValues?.get(1)
+                HalDecl(name, format, version, transport == "passthrough")
+            }.toList()
+        }
+    }
+
+    /** android.hardware.audio@2.0-service → (android.hardware.audio, 200); android.hardware.power-service.qti → (…, null) */
+    private fun halId(bin: String): HalId? {
+        val base = bin.substringAfterLast('/')
+        Regex("""^(android\.hardware\.[A-Za-z0-9_.]+?)@(\d+)(?:[.](\d+))?-""").find(base)?.let { m ->
+            return HalId(m.groupValues[1], m.groupValues[2].toInt() * 100 + (m.groupValues[3].toIntOrNull() ?: 0), aidl = false)
+        }
+        Regex("""^(android\.hardware\.[A-Za-z0-9_.]+?)(?:-service|\.service)[.-].*$""").find(base)?.let { m ->
+            return HalId(m.groupValues[1], null, aidl = true)
+        }
+        return null
+    }
+
+    /** HALs the emulator runs although the manifest does not name them: the location HAL works against the host. */
+    private val HAL_KEEP = setOf("android.hardware.gnss")
+
+    private fun halWanted(bin: String, decls: List<HalDecl>): Boolean {
+        val id = halId(bin) ?: return true
+        if (id.name in HAL_KEEP) return true
+        val same = decls.filter { it.name == id.name && it.format == (if (id.aidl) "aidl" else "hidl") }
+        if (same.isEmpty()) return false
+        if (id.aidl) return same.any { !it.passthrough }
+        // a passthrough HAL is a library its client loads itself: no program to start
+        if (same.all { it.passthrough }) return false
+        val declared = same.filter { !it.passthrough }.mapNotNull { it.version }.maxOrNull()
+        // a newer implementation of the same HAL is a duplicate: the framework asks for the declared version
+        return declared == null || (id.version != null && id.version <= declared)
+    }
+
     /** Строит план загрузки из разобранных rc-файлов; для отсутствующих служб берёт умолчания. */
-    fun plan(rc: Rc, api: Int, root: File): List<GuestService> {
+    fun plan(rc: Rc, api: Int, root: File, log: ((String) -> Unit)? = null): List<GuestService> {
         val out = ArrayList<GuestService>()
         for (r in ORDER) {
             if (api in 1 until r.minApi) continue
@@ -167,12 +235,18 @@ object InitPlan {
             // system_server starts itself for the ABI of the WebView package)
             onDemand = api >= 26 && sv.cls == "default") }
         // Treble (8.0+): the HALs are programs of their own (/vendor/bin/hw), and surfaceflinger, keystore and
-        // system_server wait for the ones the vendor manifest lists: they go up right after the service managers
-        val (hals, rest) = extras.partition { it.argv.first().substringBeforeLast('/').endsWith("/bin/hw") }
+        // system_server wait for the ones the vendor manifest lists: they go up right after the service managers.
+        // Only the manifest ones are started: an image's vendor side carries HALs of its own hardware and newer
+        // duplicates of the same interfaces, and every one of them is a process (and, if it aborts, three restarts).
+        val decls = halDecls(root)
+        val (hw, other) = extras.partition { it.argv.first().substringBeforeLast('/').endsWith("/bin/hw") }
+        val (hals, aside) = if (decls.isEmpty()) hw to emptyList()
+                            else hw.partition { halWanted(it.argv.first(), decls) }
+        if (aside.isNotEmpty()) log?.invoke("vendor HALs not in the manifest, not started: " + aside.joinToString(", ") { it.name })
         val sf = out.indexOfFirst { it.name == "surfaceflinger" }.let { if (it < 0) out.size else it }
         out.addAll(sf, hals.map { it.copy(delayMs = 100, optional = false) })
         val z = out.indexOfFirst { it.name == "zygote" }.let { if (it < 0) out.size else it }
-        out.addAll(z, rest)
+        out.addAll(z, other)
         return out
     }
 
