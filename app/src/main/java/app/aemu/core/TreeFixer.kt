@@ -112,6 +112,7 @@ class TreeFixer(
     fun fixup(owners: Boolean = true) {
         if (owners) seedOwners()
         installNative64()
+        vendorHidlTransport()
         protectOat()
         fixThemeXml()
         parkWhetstone()
@@ -721,6 +722,28 @@ class TreeFixer(
 
     private val VENDOR_HALS = setOf("gralloc", "hwcomposer", "copybit", "lights", "sensors", "audio", "power", "memtrack",
         "camera", "gps", "fingerprint", "gxfingerprint", "consumerir", "bluetooth", "nfc", "vibrator", "keystore", "gatekeeper")
+
+    /**
+     * The graphics mapper of 8.0+ is a passthrough HAL: libui loads vendor/lib64/hw/android.hardware.graphics.mapper
+     * @2.0-impl.so in the linker's vendor namespace. That library asks for libhidltransport.so, which the linker looks
+     * for in the vendor namespace only (/vendor/lib64), while 10+ keeps the library (an empty stub there, the real code
+     * is in libhidlbase) on the system side. A vendor side without its own copy (the AOSP emulator image's) makes the
+     * load fail: SurfaceFlinger aborts with "gralloc-mapper is missing" and the guest never starts. The system's copy is
+     * the same LLNDK stub and can be loaded from the vendor directory.
+     */
+    private fun vendorHidlTransport() = runCatching {
+        val hw = File(root, "vendor/lib64/hw")
+        if (!hw.list().orEmpty().any { it.startsWith("android.hardware.graphics.mapper@") && it.endsWith("-impl.so") }) return@runCatching
+        for (name in listOf("libhidltransport.so", "libhwbinder.so")) {
+            val vendor = File(root, "vendor/lib64/$name")
+            val system = File(root, "system/lib64/$name")
+            if (vendor.exists() || !system.isFile) continue
+            vendor.parentFile?.mkdirs()
+            system.inputStream().use { i -> vendor.outputStream().use { o -> i.copyTo(o) } }
+            vendor.setReadable(true, false)
+            log("vendor/lib64/$name: the system's copy (the mapper HAL is loaded in the vendor namespace)")
+        }
+    }.onFailure { log("vendor hidl transport: $it") }
 
     private fun sameContent(asset: String, f: File): Boolean = runCatching {
         fun crc(i: java.io.InputStream): Long {
