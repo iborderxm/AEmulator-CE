@@ -4,6 +4,7 @@ import java.io.DataInputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
 
 /**
  * Замена property_service из init: принимает setprop от гостя и пишет в общую область,
@@ -59,6 +60,8 @@ class PropService(private val paths: VmPaths, private val log: (String) -> Unit)
             return false
         }
         f.parentFile?.mkdirs()
+        // (an image dumped from a running device carries /dev/__properties__ as a directory of per-context areas)
+        if (f.isDirectory && !Files.isSymbolicLink(f.toPath())) f.deleteRecursively()
         tpl.copyTo(f, overwrite = true)
         // (a larger area for a kernel that asks for one: the C library maps the file whole, whatever its length)
         if (f.length() < size) runCatching { java.io.RandomAccessFile(f, "rw").use { it.setLength(size.toLong()) } }
