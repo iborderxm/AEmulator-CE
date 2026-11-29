@@ -84,7 +84,59 @@ class TreeFixer(
         File(root, "dev/binder").takeIf { it.isDirectory }?.let { wipe(it) }
         File(root, "dev/cpuctl").takeIf { it.exists() }?.let { wipe(it) }
         log("firmware prep: vendor modules set aside: $n")
+        remove32BitApps()
     }
+
+    /**
+     * Apps whose native code is 32-bit only cannot run here: the guest is told it has arm64 alone (ro.product.cpu
+     * .abilist, abilist32 empty) and there is no 32-bit engine to start their processes, so such an app is installed
+     * with no usable ABI and dies in its first native call - a launcher entry that only crashes. They are deleted, so
+     * the space their libraries take is not spent on code that can never be loaded; an app that also ships arm64
+     * libraries stays, and so does a pure-Java one (it runs in the 64-bit zygote like any other).
+     */
+    private fun remove32BitApps() {
+        var n = 0
+        for (rel in listOf("system/app", "system/priv-app", "system/product/app", "system/product/priv-app",
+            "system/system_ext/app", "system/system_ext/priv-app", "product/app", "product/priv-app",
+            "system_ext/app", "system_ext/priv-app", "vendor/app", "vendor/priv-app", "odm/app", "odm/priv-app")) {
+            for (app in File(root, rel).listFiles().orEmpty()) {
+                val apks = if (app.isDirectory) app.walkTopDown().filter { it.isFile && it.name.endsWith(".apk") }.toList()
+                    else if (app.name.endsWith(".apk")) listOf(app) else emptyList()
+                if (apks.isEmpty()) continue
+                var arm64 = false
+                var native = false
+                for (apk in apks) {
+                    val (a64, libs) = apkAbis(apk)
+                    if (a64) { arm64 = true; break }
+                    if (libs) native = true
+                }
+                // (a base APK of its own without libraries but a split with 32-bit ones: the package has native code
+                // and none of it for arm64, so the whole directory goes)
+                if (arm64 || !native) continue
+                val path = app.relativeTo(root).path
+                if (app.deleteRecursively()) {
+                    n++
+                    log("32-bit only: /$path removed")
+                }
+            }
+        }
+        if (n > 0) log("32-bit only apps removed: $n")
+    }
+
+    /** (has arm64 libraries, has native libraries of any ABI) of an APK, read from the names in its archive */
+    private fun apkAbis(apk: File): Pair<Boolean, Boolean> = runCatching {
+        java.util.zip.ZipFile(apk).use { zip ->
+            var arm64 = false
+            var native = false
+            for (e in zip.entries()) {
+                val name = e.name
+                if (!name.startsWith("lib/")) continue
+                native = true
+                if (name.startsWith("lib/arm64-v8a/")) { arm64 = true; break }
+            }
+            arm64 to native
+        }
+    }.getOrDefault(false to false)
 
     // ---------------------------------------------------------------- перед каждым запуском
 
