@@ -102,6 +102,7 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - **2026-11-29**：删除固件改为连带删除内存卡目录并清理无主目录，确认文案同步；补充删除的镜像锁与忙碌提示。
 - **2026-11-29**：修复 Activity 重建重放启动 Intent 导致的重复导入（`savedInstanceState` 守卫）。
 - **2026-11-29**：新增 [AGENTS.md](AGENTS.md) 与本文件；代码改动已提交于 `53d44a3`（分支 `no32`）。
+- **2026-11-29**：修复 Android 12（API 31）默认 `ro.vndk.version` 误设为 32 导致 `linkerconfig` 崩溃、镜像无法启动的问题；改为 31 后 `arsib6` 在 19 秒内完成启动。
 
 ## 7. 待办
 

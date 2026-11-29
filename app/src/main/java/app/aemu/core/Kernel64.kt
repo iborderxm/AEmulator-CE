@@ -370,7 +370,8 @@ enum class Kernel64(
             // composer of the releases before is still in it
             "debug.renderengine.backend" to "gles"),
         procFiles = mapOf("tp_lockdown_info" to "4636320131320200\n"),
-        propDefaults = mapOf("ro.vndk.version" to "32", "ro.vendor.build.security_patch" to "2022-07-05"), ownVendorUnderGsi = true,
+        // (12 ships VNDK 31: its linkerconfig aborts on a version the image has no package of)
+        propDefaults = mapOf("ro.vndk.version" to "31", "ro.vendor.build.security_patch" to "2022-07-05"), ownVendorUnderGsi = true,
         sysFiles = mapOf("android_lcd/lcd_name" to "aemu\n"),
         ownVndkDir = "vendor/lib64/aemu-vndk", manifestFragmentsAside = true, trebleLinkerConfig = true, propAreaSize = 512 * 1024, cgroup2Root = true, oneFingerprint = true, vendorHeapProps = true,
         firmwareOwn = listOf("vendor#bin#hw#android.hardware.media.omx@1.0-service", "vendor#etc#init#android.hardware.media.omx@1.0-service.rc",
