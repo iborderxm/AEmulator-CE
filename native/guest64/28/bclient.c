@@ -170,7 +170,6 @@ static long binder_open(long flags, const char *dev_name) {
         g_bmap = 0; g_block = 0; g_bpid = pid; g_abi_logged = 0;
     }
     long s = bconnect(1, (flags & 02000000) != 0, -1, target_sock);
-    if (g_is32) { say("aemu64: binder_open "); say(dev_name ? dev_name : "?"); say(" = "); hex((u64)s); say("\n"); }
     if (s < 0) return s;
     for (int i = 0; i < 8; i++) if (!g_bfds[i]) {
         g_bfds[i] = (int)s + 1;
