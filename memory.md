@@ -66,6 +66,13 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 - 裁剪/导出/启动对话框由 `LibraryModel` 的 StateFlow 驱动，Activity 重建后自动恢复，任务与取消入口不丢失。
 - `MainActivity` 只在 `savedInstanceState == null` 时处理启动 Intent，避免旋转或重建时重复导入/启动。
 
+### QEMU arm64 重建（32PLAN Phase 1A）
+
+- `native/qemuarm/dependencies.lock` 是依赖唯一真值：header 记录 QEMU 存档、Alpine minirootfs、main/community 两个 APKINDEX 的 URL 与 SHA-256，加 `PACKAGE_COUNT` 与 `APORTS_REPOSITORY`；每个包一行，制表符分隔 9 字段：`P`、repo（main/community）、包名、版本、aports 包名、aports 提交（40 位十六进制）、许可证、APK 的 SHA-256、APK URL。
+- 锁只能由 `qemu-arm-bootstrap.yml` 在真实 arm64 runner 上生成，禁止手编；仅在基线（QEMU 或 Alpine 版本）变更时重跑，审查后提交。
+- `qemu-arm.yml` 只读锁、离线直装锁内 APK 文件，不执行 `apk update`；产物 `libqemu_arm.so` 必须全静态：无 `PT_INTERP`/`DT_NEEDED`、16 KiB 页对齐。
+- 两个 workflow 都是 `workflow_dispatch`；GitHub 只 dispatch 默认分支上存在的工作流。
+
 ## 4. 已知问题与限制
 
 - 历史事故：曾把 `ext.shared` / `ext.services` 当作 Google 组件移除，导致镜像开机时报 `Missing required shared library:android.ext.services`；原始固件已丢失时无法恢复。现已在 `AppTrim` 中保护。
@@ -76,6 +83,15 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 - 引擎 arm64-only，32 位固件/应用无运行路径，这是产品约束而非缺陷。
 - l10n 漂移（事故教训）：`app/l10n/keys.py` 与 `langs/*.py` 已与提交的 `strings.xml` 严重脱节（py 约 99 键，XML 约 279 键；仓库只跟踪 `values/` 与 `values-zh-rCN/` 两个 XML）。**禁止运行 `python app/l10n/gen.py`**：它会按 py 重写 XML，删除约 180 个键并生成 16 个未跟踪 locale 目录，导致 Kotlin 编译失败。新增/修改用户可见文案直接编辑这两个 XML 并保持中英同步。恢复方法：`git checkout HEAD -- app/src/main/res/` 后删掉 gen.py 生成的未跟踪目录，再手工重放改动。
 - 本地无 bash 在 PATH，但 git 自带 `bash.exe`（Git 安装目录下 `bin/bash.exe`），可用于对 `native/qemuarm/*.sh` 做 `bash -n` 语法检查；Windows 上无 WSL/git-bash-in-PATH 时不要假设能直接跑 bash。
+- CI 踩坑（Phase 1A，长期有效）：
+  - Windows 提交的 shell 脚本会丢可执行位：workflow 必须先 `chmod +x`，并在仓库内对脚本执行 `git update-index --chmod=+x`。
+  - `gitlab.alpinelinux.org` 对 GitHub Actions runner 的 `ls-remote`/`clone` 返回 HTTP 418（封 runner IP）；aports 一律用 GitHub 镜像 `https://github.com/alpinelinux/aports`（ref 与官方一致）。
+  - 固定版 Alpine minirootfs 的基础包可能早于所锁 APKINDEX 快照（如 `apk-tools-2.14.4-r1` vs 索引里的 `2.14.13-r0`）；枚举已装包前必须 `apk upgrade -a` 对齐索引版本。
+  - `apk info -v <name>` 输出 `name-version - description`，不能用于 `grep -Fx` 全词匹配；版本比对只能用无参 `apk info -v`（纯 `name-version` 行）。
+  - QEMU 8.2.4 在 musl 1.2.5 下编译 `linux-user/syscall.c` 报 `storage size of 'fl' isn't known` 及 `pread64`/`pwrite64` 隐式声明：musl 的 `fcntl.h` 只在 `_LARGEFILE64_SOURCE` 下提供 `flock64`，`_GNU_SOURCE` 不隐含它；configure 需加 `--extra-cflags=-D_LARGEFILE64_SOURCE`。
+  - 解析链接 map 的输入文件：路径含 `../..` 与 Alpine merged-/usr 符号链接，`apk info --who-owns` 前必须 `readlink -f`；`LOAD` 行里还有 `LOAD linker script …` 等非路径条目，只接受含 `/` 的第二字段，其余单独记录。
+  - bootstrap 以 root 运行，产物归 root；后续非 root 的校验/上传步骤需先 `chmod -R a+rX`（二进制另加 `a+rx`）。
+  - PAT 无 repository Administration 写权限：改默认分支的 `PATCH` 返回 403，只能由用户在 Web UI 操作；它能 dispatch 工作流与 SSH 推送。
 
 ## 5. 环境与验证
 
@@ -112,15 +128,17 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 
 - **2026-11-30**：实施 32PLAN Phase 1A（QEMU 重建 CI）。新增 `native/qemuarm/build-bootstrap.sh`、`build-inner-bootstrap.sh` 与 `.github/workflows/qemu-arm-bootstrap.yml`（一次性引导，`workflow_dispatch` + `ubuntu-24.04-arm`）：在真实 arm64 runner 上从网络装工具链、枚举已装包，生成 `dependencies.lock` 并交接给已审计的 `build-inner.sh` 构建；`dependencies.lock` 由运行产出、禁止手编。基线哈希已用真实下载核对（QEMU 8.2.4 `ecf5537…`、Alpine 3.20.10 minirootfs、main/community APKINDEX，均与官方源一致）。用真实 APKINDEX 模拟证明引导生成的锁能通过 `build-android.sh` 校验（全索引 24040 包的 name/version 正则通过）。修复 `build-android.sh` version 正则缺 `-` 导致所有 Alpine 版本（含 `-rN`）被拒的 bug；4 个 shell 脚本均通过 `bash -n`。`gh` 本地未登录，需用户在 GitHub Web 手动触发 `qemu-arm-bootstrap.yml`，审查 artifact 中的 `dependencies.lock` 后提交，再触发 `qemu-arm.yml` 做离线复现。32PLAN §7.2 与 Phase 1A 已同步记录引导流程。
 - **2026-11-30**：32PLAN Phase 1B 设计调查完成，结论：ARM32/arm64 Binder ABI 转换放在 N64 `bclient.c`（seccomp 前端），不放 QEMU ioctl 前端。依据：binder ioctl 被每进程 seccomp（exec 进 qemu-arm 后仍保留）拦截后直接交 `bclient.c` 的 `binder_ioctl`，QEMU 不参与命令分发；`-B 0` 使 guest 地址==宿主地址，`g_is32` 已在共享单元可用；shim↔daemon 线协议（`bproto.h`）带显式 64 位尺寸、与位数无关，故 `binderd64` 不改、所有位数同一服务域（满足不引入独立 SENSES `GUEST_BINDER` 域）。策略：在 guest↔shim 边界按 `g_is32` 做 32↔64 规整，BC_* 命令按低 16 位匹配以兼容两种 size 编码。矩阵审计：`bclient.c` 在 API 24–37 有 5 个漂移变体（{24,25}、{26,27,28}、{29,30}、{31,33,34,35}、{36,37}，API 32 无目录），改动须覆盖全部 5 个。结论已写入 32PLAN §5.4 与 Phase 1B 第 1 步。
+- **2026-11-30**：Phase 1A 闭环。`qemu-arm-bootstrap.yml` 在真实 `ubuntu-24.04-arm` 上生成 `dependencies.lock`（159 包、aports `9d9c124`、171 行，`PACKAGE_COUNT` 与 P 行数一致），构建出全静态 `libqemu_arm.so`（ELF64 AArch64 static-pie，无 `PT_INTERP`/`DT_NEEDED`，2 段 PT_LOAD，最小对齐 `0x4000`，`qemu-arm version 8.2.4`）。锁已提交 `1ca2a59`；抽样 musl/libcurl/py3-pip 的 SHA-256 与 CDN 实下载逐一相符。随后 `qemu-arm.yml` 只读该锁完成离线复现（不跑 `apk update`，2m38s 全绿），证明锁可自洽复现二进制。
+- **2026-11-30**：Phase 1A 期间多处 CI 修复（均已推送 `no32`）：脚本可执行位、aports 改 GitHub 镜像、`apk upgrade -a` 对齐索引、`apk info -v` 格式、staging 补 `build-android.sh`、musl `_LARGEFILE64_SOURCE`、link map 路径 canonicalize 与伪 `LOAD` 行、校验/上传步骤的产物路径与 root 产物权限。另新增只含 lock+manifest 的小 artifact `qemu-arm-bootstrap-review`，便于审查而无需下 567 MB 大包。
 
 ## 7. 待办
 
 - 在可用的 GMS 镜像上验证依赖提示（按库名）与 Google 组交互。
 - 找同时含 32 位应用/跨分区同名应用的镜像，验证 `apps32` 去重与缓存匹配。
 - 为 `AppTrim`、`FirmwareExport` 的路径与过滤逻辑补单元测试。
-- 用户在 GitHub Web 手动触发 `.github/workflows/qemu-arm-bootstrap.yml` → 审查 artifact 中的 `dependencies.lock` → 提交 → 触发 `qemu-arm.yml` 做一次离线复现构建，核对全静态 16 KiB 对齐的 `qemu-arm`，完成 Phase 1A。
+- 把仓库默认分支从 `no32` 改回 `main`（PAT 无 admin 权限，须 Web UI 操作）；仅当需要 dispatch qemu-arm 工作流时才临时切到 `no32`，用完即还原。
 - Phase 1B 实现：按 §5.4 结论在 5 个 `bclient.c` 变体的 guest↔shim 边界实现 32↔64 规整，并用最小 ioctl 探针在设备上确认 32 位命令号/结构偏移与各 ROM libbinder 一致。
-- 提交 `AGENTS.md`、本文件及 Phase 0/1A 的未提交变更（分提交：Phase 0 门禁、Phase 1A CI 脚本与工作流、32PLAN 与 memory 文档）。
+- 提交 `AGENTS.md`、本文件与 32PLAN 的未提交文档变更（Phase 0/1A 的代码与工作流已提交）。
 
 ## 8. 与代理记忆的关系
 
