@@ -89,6 +89,7 @@ set -- \
     --disable-werror \
     --without-default-features \
     --extra-cflags=-O2 \
+    --extra-cflags=-D_LARGEFILE64_SOURCE \
     "--extra-ldflags=-Wl,-z,max-page-size=16384 -Wl,-Map=$OUT/qemu-arm.map"
 printf '%s\n' "$@" > "$OUT/configure-flags.txt"
 ../configure "$@"
