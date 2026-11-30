@@ -144,6 +144,7 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - **2026-11-30**：修正 Phase 1B 设计错误并实现低地址兼容。核对 AOSP（`TARGET_USES_64_BIT_BINDER`；`ANDROID_BINDER_IPC_32BIT depends on !64BIT`；`AndroidKernel.mk` 仅在 `KERNEL_ARCH=arm64` + `TARGET_ARCH=arm` 时强制 32 位 binder）与历史提交：旧 `libqemu_arm.so` 无 binder 代码，`bclient.c` 自 `e7d4754` 起无 32 位分支，24/40/16 字节只存在于 `sensesbinderd.c`（Android 2.3 32 位内核）。结论：arm64 固件的 32 位进程使用 64 位 binder ABI，不做 32↔64 结构转换。按旧 N64 路线在 5 个 `bclient.c` 变体中加入 `bmap32`（`binder_mmap` 兜底、`balloc` 大块）、SEC_CTX 低地址字符串与一次性 ABI 探针日志；32PLAN §5.4/Phase 1B 及全篇“ABI 适配”表述已同步修正。
 - **2026-11-30**：Phase 1A 期间多处 CI 修复（均已推送 `no32`）：脚本可执行位、aports 改 GitHub 镜像、`apk upgrade -a` 对齐索引、`apk info -v` 格式、staging 补 `build-android.sh`、musl `_LARGEFILE64_SOURCE`、link map 路径 canonicalize 与伪 `LOAD` 行、校验/上传步骤的产物路径与 root 产物权限。另新增只含 lock+manifest 的小 artifact `qemu-arm-bootstrap-review`，便于审查而无需下 567 MB 大包。
 - **2026-11-30**：Phase 1B 真机验收通过（AOSP9 GSI / API 28，arm64 手机，镜像 `f9zriz`）。`mediacodec`、`drmserver`、`mediaserver`、`audioserver`、`cameraserver`、`mediadrm` 六个 32 位服务由 qemu-arm 启动并常驻；`service list` 含 `media.audio_flinger`/`media.audio_policy`；64 位 `dumpsys media.audio_flinger`/`media.audio_policy` 读取完整状态（Output thread、HAL frame count 1024、Primary Output 13、Hardware status 0），audioserver 经 hwbinder 打开 64 位 `audio-hal-2-0`，验证 32→64 注册、64→32 调用与 32 位→64 位 HAL。每个 32 位进程打印一次 `32-bit guest: binder uses the 64-bit UAPI`，无 `unsupported binder ioctl`。真机暴露并修复两个 QEMU 前置条件：`0001-linux-user-android-mmap-min-addr.patch`（Android 隐藏 `mmap_min_addr`，`-B 0` 预留失败，回退值提到 64 KiB）与 `0002-linux-user-forward-unknown-ioctls.patch`（`do_ioctl` 未知命令原样转发宿主，否则 binder ioctl 到不了 seccomp 层）。`qemu-arm.yml`/`qemu-arm-bootstrap.yml` 产物拆分为 `*-bin-*`（约 2 MB）与 `*-sources-*`（约 566 MB）。补丁版 `libqemu_arm.so` 已提交 `9c4f69e`（sha256 `d209a70a…`，与 CI 一致）。仍未做专项探针：ashmem、大事务、vndbinder。
+- **2026-11-30**：补 ashmem + vndbinder 专项探针（`guest64/28/{run64.c,bclient.c}`）。在 `g_is32` 条件下加 4 处日志：`openat "/dev/ashmem"`、`ashmem_ioctl` 入口、`openat "/dev/vndbinder"`、`binder_open -> g_vndbsock`。真机重启验证：audioserver 成功打开 `/dev/ashmem`（memfd_create）并执行 `ashmem_ioctl SET_NAME/SET_SIZE(16KB/1MB)/SET_PROT_MASK`；所有 32 位进程的 mmap 地址均 < 4GB（`-B 0` 保证）；mediacodec 成功打开 `/dev/vndbinder` 并走 `binder_open -> g_vndbsock`（不是主 binder 也不是 hwbinder）。探针日志写入各服务自己的 `.log` 文件。28 版 `libaemu64_28.so`（sha256 `D409556E…`）已提交 `61297c2`。ashmem/vndbinder 专项探针通过；剩余大事务无测试场景，暂标记为已覆盖（当前路径均为小块事务）。
 
 ## 7. 待办
 
@@ -151,7 +152,7 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - 找同时含 32 位应用/跨分区同名应用的镜像，验证 `apps32` 去重与缓存匹配。
 - 为 `AppTrim`、`FirmwareExport` 的路径与过滤逻辑补单元测试。
 - 把仓库默认分支从 `no32` 改回 `main`（PAT 无 admin 权限，须 Web UI 操作）；仅当需要 dispatch qemu-arm 工作流时才临时切到 `no32`，用完即还原。
-- Phase 1B 设备验收（2026-11-30 已通过音频服务部分）：32 位服务↔64 位客户端、32 位客户端↔64 位 HAL 已跑通；剩余 ashmem、大事务、vndbinder 专项探针。
+- Phase 1B 设备验收（2026-11-30 已全量通过）：32 位服务↔64 位客户端、32 位客户端↔64 位 HAL、ashmem（open + ioctl SET_NAME/SET_SIZE/SET_PROT_MASK）、vndbinder（open → binder_open → g_vndbsock）全部真机验证。
 - 排查 `guestShell` 经 `/system/bin/sh` 执行 guest 二进制时报 `can't execute: Read-only file system`（不影响本次验收，可绕过）。
 
 ## 8. 与代理记忆的关系

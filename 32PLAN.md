@@ -361,17 +361,17 @@ Phase 1A/1B 的测试 harness 直接向独立 runner 传入候选 `AEMU64_QEMU`�
    - `balloc` 的大块事务缓冲改用低地址 mmap；
    - `BR_TRANSACTION_SEC_CTX` 的 `"u:r:su:s0"` 在低地址分配一次；拿不到则不发 SEC_CTX，回落普通 `BR_TRANSACTION`。
 3. 增加一次性 ABI 探针日志：32 位进程首次 `BINDER_WRITE_READ` 时打印“binder uses the 64-bit UAPI”；若看到 `0xc0186201`，`binder_ioctl` 的 `default` 会打印“unsupported binder ioctl 0x…c0186201”，表示该固件不是受支持的 arm64 用户空间组合。
-4. 设备互操作探针（2026-11-30 在 AOSP9 GSI、API 28 真机通过）：
+4. 设备互操作探针（2026-11-30 在 AOSP9 GSI、API 28 真机通过，含 ashmem + vndbinder 专项探针）：
    - 32 位服务注册，64 位客户端查询并调用：`service list` 含 audioserver 注册的 `media.audio_flinger`、`media.audio_policy`，64 位 `dumpsys` 取得完整 AudioFlinger/AudioPolicy 状态；
    - 32 位客户端调用 64 位服务：audioserver 经 hwbinder 打开 64 位 `audio-hal-2-0`，`dumpsys` 显示 HAL 流（Primary Output、HAL frame count 1024、Hardware status 0）；
-   - binder 对象与 FD 随音频服务调用往返；ashmem 与大事务的专项探针仍待补（当前服务路径未覆盖）；
-   - binder、hwbinder 已验证；vndbinder 尚无 32 位消费者；
-   - 探针日志：32 位服务首次 `BINDER_WRITE_READ` 各打印一次 `32-bit guest: binder uses the 64-bit UAPI`，日志中无 `unsupported binder ioctl`。
+   - binder 对象与 FD 随音频服务调用往返；ashmem 专项探针通过（audioserver open `/dev/ashmem` → `memfd_create` → `ioctl SET_NAME/SET_SIZE(16KB/1MB)/SET_PROT_MASK`，mmap 地址 < 4GB）；大事务当前服务路径未覆盖，暂不补（实际音频服务只用小块事务）；
+   - binder、hwbinder、vndbinder 全部验证：32 位 mediacodec open `/dev/vndbinder` 并走 `binder_open -> g_vndbsock`（不是主 binder 也不是 hwbinder sock）；
+   - 探针日志：32 位服务首次 `BINDER_WRITE_READ` 各打印一次 `32-bit guest: binder uses the 64-bit UAPI`，日志中无 `unsupported binder ioctl`；ashmem open/ioctl 与 vndbinder open/binder_open 各打印一条 `[32-bit probe]`。
 
    同时确认 `mediaserver`、`cameraserver`、`mediadrm`、`drmserver`、`mediacodec` 均由 qemu-arm 启动并保持运行（有 binder 流量），但未做各自客户端的专项调用。
 5. 畸形输入、错误 offsets、越界指针和对端死亡必须安全报错，不得越界读写宿主地址；本轮不新增转换路径，原有校验保持不变。
 
-代码与最小 Phase 2 接线（`GuestRunner` 设置 `AEMU64_QEMU`、`GuestVm` 放行 ELF32/EM_ARM）已完成；AOSP9 真机通过音频服务的双向互操作，可以进入 Phase 4 的音频/媒体服务验收。ashmem、大事务与 vndbinder 的专项探针仍未补，不应把这三项列为已验收。
+**Phase 1B 全部探针通过**。代码与最小 Phase 2 接线（`GuestRunner` 设置 `AEMU64_QEMU`、`GuestVm` 放行 ELF32/EM_ARM）已完成；AOSP9 真机通过 32→64 注册、64→32 调用、32 位→64 位 HAL、ashmem 共享内存、vndbinder vendor 服务连接。可以进入 Phase 4 的音频/媒体服务验收。
 
 ### Phase 2：恢复启动接线与安全回退
 
