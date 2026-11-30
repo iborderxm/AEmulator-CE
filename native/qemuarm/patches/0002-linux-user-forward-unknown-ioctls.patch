@@ -1,0 +1,47 @@
+From: AEmulator CE <noreply@aemulator.invalid>
+Subject: linux-user: forward unknown ioctls to the host device
+
+QEMU answers every ioctl that its table does not list with ENOTTY and never
+makes the host syscall.  A kernel forwards unknown requests to the device
+driver, and AEmulator CE's 32-bit binder support depends on that: the guest's
+binder ioctls (BINDER_VERSION, BINDER_WRITE_READ, ...) have to reach the
+engine's seccomp handler, which implements the binder driver in user space.
+Without this, a 32-bit audioserver opens /dev/binder and then fails the
+version check.
+
+Pass unknown requests through unchanged, which is what the kernel does.  The
+commands whose structures need 32/64-bit translation are all in the table
+above and keep using it.
+
+This patch is part of AEmulator CE's reproducible qemu-arm build and is
+distributed under the GNU General Public License version 2, like the rest of
+QEMU.
+---
+ linux-user/syscall.c | 18 +++++++++++++++---
+ 1 file changed, 15 insertions(+), 3 deletions(-)
+
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -5578,11 +5578,18 @@ static abi_long do_ioctl(int fd, int cmd, abi_long arg)
+     ie = ioctl_entries;
+     for(;;) {
+         if (ie->target_cmd == 0) {
+-            qemu_log_mask(
+-                LOG_UNIMP, "Unsupported ioctl: cmd=0x%04lx\n", (long)cmd);
+-            return -TARGET_ENOTTY;
++            /*
++             * [AEmulator CE] A guest driver can define ioctls that this table
++             * does not list (binder is one).  The kernel forwards unknown
++             * requests to the device driver unchanged, and the engine's
++             * seccomp handler needs to see them, so do the same here instead
++             * of failing with ENOTTY.  Requests that need 32/64-bit structure
++             * translation are all in the table above and keep using it.
++             * Distributed under the GNU General Public License version 2.
++             */
++            return get_errno(safe_ioctl(fd, (unsigned int)cmd, arg));
+         }
+         if (ie->target_cmd == cmd)
+             break;
+         ie++;
+     }
+     arg_type = ie->arg_type;
