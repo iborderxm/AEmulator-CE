@@ -112,8 +112,11 @@ awk '$1 == "LOAD" { print $2 }' "$OUT/qemu-arm.map" | sort -u > "$OUT/link-input
 while IFS= read -r input; do
     case "$input" in
         /*) full=$input ;;
-        *) full=$(readlink -f "$BUILD_DIR/$input") ;;
+        *) full=$BUILD_DIR/$input ;;
     esac
+    # The linker map records gcc -B paths containing "../.." and Alpine's
+    # merged-/usr symlinks; `apk info --who-owns` only matches the real path.
+    full=$(readlink -f "$full")
     [ -f "$full" ] || fail "linker input no longer exists: $input"
     case "$full" in
         "$SOURCE_DIR"/*)
