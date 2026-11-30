@@ -66,6 +66,14 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 - 裁剪/导出/启动对话框由 `LibraryModel` 的 StateFlow 驱动，Activity 重建后自动恢复，任务与取消入口不丢失。
 - `MainActivity` 只在 `savedInstanceState == null` 时处理启动 Intent，避免旋转或重建时重复导入/启动。
 
+### 32 位 binder（32PLAN Phase 1B）
+
+- arm64 固件的 32 位进程与 64 位进程共用 **64 位 binder 结构 ABI**：`TARGET_USES_64_BIT_BINDER` 为 true，`CONFIG_ANDROID_BINDER_IPC_32BIT` 只用于“64 位内核 + 纯 32 位用户空间”（`TARGET_ARCH=arm`），新内核该 Kconfig 已 `depends on !64BIT`。`BINDER_WRITE_READ` 仍是 `0xc0306201`，`binder_write_read` 48 字节、`binder_transaction_data` 64 字节、offsets 8 字节、`flat_binder_object` 24 字节。
+- 历史依据：旧 N64 的 `libqemu_arm.so` 只是翻译器（二进制无 binder 代码）；`native/guest64/<api>/bclient.c` 自初始提交 `e7d4754` 起没有 32 位布局分支。24B/40B/16B 的 32 位 UAPI 只属于已删除的 SENSES `libsensesbinderd.so`（Android 2.3、32 位内核）。
+- 一期只补低地址：`bclient.c` 的 `bmap32` 用于 `binder_mmap` 兜底与 `balloc` 大块分配；`BR_TRANSACTION_SEC_CTX` 的 `"u:r:su:s0"` 在低地址分配一次，失败则回落普通 `BR_TRANSACTION`。`g_is32` 首次 `BINDER_WRITE_READ` 在 guest 日志打印一次 ABI 探针；遇到 `0xc0186201` 会在 `default` 打印 `unsupported binder ioctl` 与命令号。
+- 改动覆盖 5 个 `bclient.c` 变体（`21`→`22/23/24/25`、`26`→`27/28`、`29`→`30`、`31`→`33/34/35`、`36`→`37`）。
+- 未验收：真机上的 32 位服务↔64 位客户端互调、FD/ashmem/大事务，以及 hwbinder/vndbinder。
+
 ### QEMU arm64 重建（32PLAN Phase 1A）
 
 - `native/qemuarm/dependencies.lock` 是依赖唯一真值：header 记录 QEMU 存档、Alpine minirootfs、main/community 两个 APKINDEX 的 URL 与 SHA-256，加 `PACKAGE_COUNT` 与 `APORTS_REPOSITORY`；每个包一行，制表符分隔 9 字段：`P`、repo（main/community）、包名、版本、aports 包名、aports 提交（40 位十六进制）、许可证、APK 的 SHA-256、APK URL。
@@ -127,8 +135,9 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - **2026-11-29**：实施 32PLAN Phase 0：新增 `FirmwareSupport` 统一 API 24–37 门禁；导入拒绝越界和无法识别的版本，已有镜像在 VM 构造及 `Kernel64.forApi()`、TreeFixer 之前拒绝启动，普通启动、ACTION_BOOT 和 recovery 共用。未知 release 不再默认按 API 19；新增英文/中文提示与边界单元测试。设备验证 API 23 和未知版本导入均显示中文错误且不留镜像；临时 API 23 旧配置经 ACTION_BOOT 未生成任何运行文件。`testStandardDebugUnitTest` 6 项与 `assembleStandardDebug` 通过。
 
 - **2026-11-30**：实施 32PLAN Phase 1A（QEMU 重建 CI）。新增 `native/qemuarm/build-bootstrap.sh`、`build-inner-bootstrap.sh` 与 `.github/workflows/qemu-arm-bootstrap.yml`（一次性引导，`workflow_dispatch` + `ubuntu-24.04-arm`）：在真实 arm64 runner 上从网络装工具链、枚举已装包，生成 `dependencies.lock` 并交接给已审计的 `build-inner.sh` 构建；`dependencies.lock` 由运行产出、禁止手编。基线哈希已用真实下载核对（QEMU 8.2.4 `ecf5537…`、Alpine 3.20.10 minirootfs、main/community APKINDEX，均与官方源一致）。用真实 APKINDEX 模拟证明引导生成的锁能通过 `build-android.sh` 校验（全索引 24040 包的 name/version 正则通过）。修复 `build-android.sh` version 正则缺 `-` 导致所有 Alpine 版本（含 `-rN`）被拒的 bug；4 个 shell 脚本均通过 `bash -n`。`gh` 本地未登录，需用户在 GitHub Web 手动触发 `qemu-arm-bootstrap.yml`，审查 artifact 中的 `dependencies.lock` 后提交，再触发 `qemu-arm.yml` 做离线复现。32PLAN §7.2 与 Phase 1A 已同步记录引导流程。
-- **2026-11-30**：32PLAN Phase 1B 设计调查完成，结论：ARM32/arm64 Binder ABI 转换放在 N64 `bclient.c`（seccomp 前端），不放 QEMU ioctl 前端。依据：binder ioctl 被每进程 seccomp（exec 进 qemu-arm 后仍保留）拦截后直接交 `bclient.c` 的 `binder_ioctl`，QEMU 不参与命令分发；`-B 0` 使 guest 地址==宿主地址，`g_is32` 已在共享单元可用；shim↔daemon 线协议（`bproto.h`）带显式 64 位尺寸、与位数无关，故 `binderd64` 不改、所有位数同一服务域（满足不引入独立 SENSES `GUEST_BINDER` 域）。策略：在 guest↔shim 边界按 `g_is32` 做 32↔64 规整，BC_* 命令按低 16 位匹配以兼容两种 size 编码。矩阵审计：`bclient.c` 在 API 24–37 有 5 个漂移变体（{24,25}、{26,27,28}、{29,30}、{31,33,34,35}、{36,37}，API 32 无目录），改动须覆盖全部 5 个。结论已写入 32PLAN §5.4 与 Phase 1B 第 1 步。
+- **2026-11-30**：32PLAN Phase 1B 设计调查完成，结论：ARM32/arm64 Binder ABI 转换放在 N64 `bclient.c`（seccomp 前端），不放 QEMU ioctl 前端。依据：binder ioctl 被每进程 seccomp（exec 进 qemu-arm 后仍保留）拦截后直接交 `bclient.c` 的 `binder_ioctl`，QEMU 不参与命令分发；`-B 0` 使 guest 地址==宿主地址，`g_is32` 已在共享单元可用；shim↔daemon 线协议（`bproto.h`）带显式 64 位尺寸、与位数无关，故 `binderd64` 不改、所有位数同一服务域（满足不引入独立 SENSES `GUEST_BINDER` 域）。策略：在 guest↔shim 边界按 `g_is32` 做 32↔64 规整，BC_* 命令按低 16 位匹配以兼容两种 size 编码。矩阵审计：`bclient.c` 在 API 24–37 有 5 个漂移变体（{24,25}、{26,27,28}、{29,30}、{31,33,34,35}、{36,37}，API 32 无目录），改动须覆盖全部 5 个。结论已写入 32PLAN §5.4 与 Phase 1B 第 1 步。（该结论中的 32↔64 结构转换已被同日修正，见下一条。）
 - **2026-11-30**：Phase 1A 闭环。`qemu-arm-bootstrap.yml` 在真实 `ubuntu-24.04-arm` 上生成 `dependencies.lock`（159 包、aports `9d9c124`、171 行，`PACKAGE_COUNT` 与 P 行数一致），构建出全静态 `libqemu_arm.so`（ELF64 AArch64 static-pie，无 `PT_INTERP`/`DT_NEEDED`，2 段 PT_LOAD，最小对齐 `0x4000`，`qemu-arm version 8.2.4`）。锁已提交 `1ca2a59`；抽样 musl/libcurl/py3-pip 的 SHA-256 与 CDN 实下载逐一相符。随后 `qemu-arm.yml` 只读该锁完成离线复现（不跑 `apk update`，2m38s 全绿），证明锁可自洽复现二进制。
+- **2026-11-30**：修正 Phase 1B 设计错误并实现低地址兼容。核对 AOSP（`TARGET_USES_64_BIT_BINDER`；`ANDROID_BINDER_IPC_32BIT depends on !64BIT`；`AndroidKernel.mk` 仅在 `KERNEL_ARCH=arm64` + `TARGET_ARCH=arm` 时强制 32 位 binder）与历史提交：旧 `libqemu_arm.so` 无 binder 代码，`bclient.c` 自 `e7d4754` 起无 32 位分支，24/40/16 字节只存在于 `sensesbinderd.c`（Android 2.3 32 位内核）。结论：arm64 固件的 32 位进程使用 64 位 binder ABI，不做 32↔64 结构转换。按旧 N64 路线在 5 个 `bclient.c` 变体中加入 `bmap32`（`binder_mmap` 兜底、`balloc` 大块）、SEC_CTX 低地址字符串与一次性 ABI 探针日志；32PLAN §5.4/Phase 1B 及全篇“ABI 适配”表述已同步修正。
 - **2026-11-30**：Phase 1A 期间多处 CI 修复（均已推送 `no32`）：脚本可执行位、aports 改 GitHub 镜像、`apk upgrade -a` 对齐索引、`apk info -v` 格式、staging 补 `build-android.sh`、musl `_LARGEFILE64_SOURCE`、link map 路径 canonicalize 与伪 `LOAD` 行、校验/上传步骤的产物路径与 root 产物权限。另新增只含 lock+manifest 的小 artifact `qemu-arm-bootstrap-review`，便于审查而无需下 567 MB 大包。
 
 ## 7. 待办
@@ -137,7 +146,7 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - 找同时含 32 位应用/跨分区同名应用的镜像，验证 `apps32` 去重与缓存匹配。
 - 为 `AppTrim`、`FirmwareExport` 的路径与过滤逻辑补单元测试。
 - 把仓库默认分支从 `no32` 改回 `main`（PAT 无 admin 权限，须 Web UI 操作）；仅当需要 dispatch qemu-arm 工作流时才临时切到 `no32`，用完即还原。
-- Phase 1B 实现：按 §5.4 结论在 5 个 `bclient.c` 变体的 guest↔shim 边界实现 32↔64 规整，并用最小 ioctl 探针在设备上确认 32 位命令号/结构偏移与各 ROM libbinder 一致。
+- Phase 1B 设备验收：真机确认 32 位进程日志中的 ABI 探针为 64 位 UAPI，并跑通 32 位服务↔64 位客户端、FD/ashmem/大事务、binder/hwbinder/vndbinder；代码改动已完成，尚未编译验证与推送。
 - 提交 `AGENTS.md`、本文件与 32PLAN 的未提交文档变更（Phase 0/1A 的代码与工作流已提交）。
 
 ## 8. 与代理记忆的关系

@@ -17,7 +17,7 @@
 
 一期采用：
 
-> **arm64 N64 主引擎 + 独立 qemu-arm 用户态翻译进程 + ARM32/arm64 Binder ABI 适配层 + 现有 seccomp/虚拟设备兼容层。**
+> **arm64 N64 主引擎 + 独立 qemu-arm 用户态翻译进程 + 32 位 guest 的低地址 binder 兼容（共用 64 位 binder ABI）+ 现有 seccomp/虚拟设备兼容层。**
 
 原因：
 
@@ -27,7 +27,7 @@
 4. QEMU 可从公开源码构建，能够移除对旧闭源 `.so` 的依赖；
 5. 不需要重新实现 ARM32 指令解释、Linux syscall 或线程/信号系统。
 
-其中 **Binder ABI 适配是一期阻断项**：`-B 0` 不转换 ioctl 编号、结构宽度、offsets 或 binder 对象。未完成 32/64 位双向互操作前，不得把 audioserver、mediaserver 的“可运行”列为已解决。
+其中 **binder 结构 ABI 不是阻断项**：arm64 固件的 32 位进程与 64 位进程共用 64 位 binder ABI（依据见 §5.4），`bclient.c` 的结构解析无需转换。一期阻断项是**交回 32 位 guest 的指针必须低于 4 GB**；双向服务调用、FD、对象、ashmem 和大事务探针通过前，不得把 audioserver、mediaserver 的“可运行”列为已解决。
 
 硬件 AArch32 直接执行只作为后续可选优化，不作为一期依赖。NativeBridge、libhoudini、libndk_translation 不适合作为独立 Android 系统守护进程的通用运行环境，不采用。
 
@@ -147,36 +147,35 @@ QEMU 将 ARM32 Linux syscall 转为宿主调用后，仍进入 N64 现有兼容�
 - socket、DNS、输入、ashmem；
 - 服务日志和崩溃报告。
 
-### 5.4 ARM32/arm64 Binder ABI 差异（一期阻断项）
+### 5.4 ARM32/arm64 Binder ABI（已核实：arm64 固件共用 64 位 ABI）
 
-“syscall 仍进入 N64”不等于现有 binder 代码已经兼容 ARM32。当前 `bclient.c` 只处理 64 位协议：
+binder 结构 ABI 由固件的内核/产品位宽决定，不是由进程位数决定。arm64 固件（`TARGET_ARCH=arm64`）运行在 64 位内核上，`TARGET_USES_64_BIT_BINDER` 为 true：其中的 32 位进程也用 64 位结构（`BINDER_WRITE_READ`=`0xc0306201`、`binder_write_read`=48、`binder_transaction_data`=64、offsets=8 字节、`flat_binder_object`=24 字节）。只有“64 位内核 + 纯 32 位用户空间”（`TARGET_ARCH=arm`）才强制 32 位 binder IPC；新内核的 `CONFIG_ANDROID_BINDER_IPC_32BIT` 已 `depends on !64BIT`。同一内核驱动只有一种结构布局，arm64 固件里的 64 位 `system_server` 已要求 64 位布局，32 位进程不可能例外。
 
-| 内容 | ARM32 guest | 当前 N64 前端 |
-|---|---|---|
-| `BINDER_WRITE_READ` | 通常为 `0xc0186201` | `0xc0306201` |
-| `binder_write_read` | 24 字节，32 位指针和大小 | 48 字节，64 位字段 |
-| `binder_transaction_data` | 40 字节 | 64 字节 |
-| 事务 offsets 元素 | 4 字节 | 8 字节 |
-| flat binder object、指针修正 | 32 位布局 | 64 位布局 |
+历史代码印证同一点：
 
-`-B 0` 只保证地址可直接解释，不会自动完成上述转换。必须增加明确的 ABI 适配层，负责：
+- 旧 N64 引擎里，arm64 固件的 32 位程序由闭源 `libqemu_arm.so` 翻译；该二进制不含任何 binder 实现（无 `binder`/`GUEST_BINDER`/`AEMU64_BINDER` 字符串）。binder ioctl 一直由同一份 `native/guest64/<api>/bclient.c` + `binderd64` 处理，该文件自初始提交 `e7d4754` 起从未有 32 位布局分支。
+- `run64.c` 的既有注释写明设计前提：“Guest addresses are host addresses (-B 0), so binder and ashmem work unchanged.”
+- 24B/40B/16B/4B 的 32 位 UAPI 只存在于已删除的 SENSES 域（`libsensesbinderd.so` + `sensesbinderd.c`，guest 是 Android 2.3 armeabi、32 位内核）。历史提交 `55c3fe1`/`dd458a7` 只改那个文件。早期计划把它误当成 arm64 固件里 32 位进程的 ABI。
 
-- read/write 缓冲区、binder command/return、事务数据与 offsets 的双向转换；
-- binder 对象、weak/strong 引用、FD 和指针修正；
-- 大事务、溢出、畸形输入和进程死亡时的安全失败；
-- binder、hwbinder、vndbinder 按实际服务场景分别验证；
-- ashmem 与 mmap 的跨位数共享验证。
+因此一期**不实现 32↔64 结构转换**；按 32 位布局解读 arm64 固件的 binder 结构会直接读错内存。Phase 1B 只需处理地址空间：
 
-适配层位置已确定（Phase 1B 调查结论）：**放在 N64 `bclient.c`，不放 QEMU ioctl 前端**。理由：
+| 交回 32 位 guest 的指针 | 处理 |
+|---|---|
+| `binder_mmap` 的映射 | 必须 <4 GB；否则按低地址 hint 重试，失败返回 `-ENOMEM` |
+| `balloc` 的大块事务缓冲 | 同上（`g_is32` 时改用低地址 mmap） |
+| `BR_TRANSACTION_SEC_CTX` 的 `"u:r:su:s0"` | 低地址分配一次；拿不到则不发 SEC_CTX，回落普通 `BR_TRANSACTION` |
+
+`g_bmap` 由 guest 的 binder mmap 提供，`-B 0` 下本来就是 32 位地址，小事务从中分配。探针：`g_is32` 进程第一次 `BINDER_WRITE_READ` 时在 guest 日志打印“binder uses the 64-bit UAPI”；若 guest 传的是 `0xc0186201`，会走 `default` 分支并打印“unsupported binder ioctl 0x…c0186201”，说明该固件不是受支持的 arm64 用户空间组合。
+
+兼容处理的位置（Phase 1B 调查结论）：**放在 N64 `bclient.c`，不放 QEMU ioctl 前端**。理由：
 
 - binder ioctl 不经过 QEMU 的命令分发：每个 guest 进程装一次 seccomp 过滤器，exec 进 qemu-arm 后仍保留（`run64.c`），guest 的 binder ioctl 直接被 SIGSYS 陷阱捕获并交给同一套 `bclient.c` 的 `binder_ioctl`；QEMU 只中转被立即拦截的原始 syscall。
-- `qemu-arm -B 0` 使 guest 虚地址等于宿主虚地址，`bclient.c` 可直接解引用 guest 指针，只需按 `g_is32` 把结构重新解释为 32 位布局。
+- `qemu-arm -B 0` 使 guest 虚地址等于宿主虚地址，`bclient.c` 可直接解引用 guest 指针；32 位 guest 的差别只是它只能寻址低 4 GB。
 - shim↔daemon 线协议（`bproto.h` 的 `c_hdr`/`c_txn`/`d_hdr`）带显式 64 位尺寸，与位数无关 → `binderd64` 完全不改，所有位数连同一个守护进程和服务域，天然满足“不得引入独立 SENSES `GUEST_BINDER` 域”的约束。
 - `g_is32` 已在共享编译单元中可用（`bclient.c` 被 `run64.c` 直接 `#include`）。
-- 32 位 UAPI 尺寸可参考 SENSES `binder_proto.h`（已与 ROM 核对的 `static_assert`：`binder_write_read`=24、`binder_transaction_data`=40、`flat_binder_object`=16、offsets=4 字节）；仅内核 UAPI 结构不同，线协议无关位数。
 - 矩阵审计：`native/guest64/<api>/bclient.c` 在 API 24–37 有 5 个漂移变体（{24,25}、{26,27,28}、{29,30}、{31,33,34,35}、{36,37}，API 32 无对应目录），`run64.c` 每版独立；32 位改动须覆盖全部 5 个 `bclient.c` 变体，不得假设各版本同步。
 
-实现策略：在 guest↔shim 边界按 `g_is32` 做 32↔64 规整——输入时把 32 位 `binder_write_read`/`binder_transaction_data`/4 字节 offsets 零扩展为内部 64 位表示，输出时再写回 32 位；BC_* 命令按低 16 位（type+nr）匹配而非含 size 的全值，以同时兼容两种 size 编码。核心事务逻辑与线协议不变。最小 ioctl 探针仍用于在设备上确认 32 位命令号与结构偏移与各 ROM 的 libbinder 一致。无论哪种实现都不得把 32 位 binder 命令直接交给宿主 Android。
+实现策略：`g_is32` 时只增加低地址分配兜底（`binder_mmap`、`balloc` 大块、SEC_CTX 字符串）和一次性 ABI 探针日志；结构、命令、offsets、对象和 FD 解析保持现有 64 位路径不变。无论哪种实现都不得把 32 位 binder 命令直接交给宿主 Android。
 
 ### 5.5 QEMU 特殊处理
 
@@ -213,7 +212,7 @@ libaemu64_<tag>.so
                   N64 seccomp / 路径、属性兼容层
                          │
                          └─ binder/hwbinder
-                              │ ARM32/arm64 ABI 适配
+                              │ 低地址缓冲（<4 GB）
                               ▼
                          同一 guest binderd64 服务域
 ```
@@ -222,7 +221,7 @@ libaemu64_<tag>.so
 
 - qemu-arm 是独立进程，不作为 JNI 库加载；
 - 不让 QEMU 直接绕过 N64 的 guest 路径和虚拟设备规则；
-- binder/hwbinder 通路必须经过 ARM32/arm64 ABI 适配，并保持与 64 位进程相同的 guest 服务域；
+- binder/hwbinder 通路保持与 64 位进程相同的 64 位结构 ABI 和 guest 服务域，交回 32 位 guest 的缓冲与上下文指针必须低于 4 GB；
 - 不把 guest 的 `/dev/binder` 错连到宿主 Android 的 servicemanager，也不引入独立的 SENSES `GUEST_BINDER` 域；
 - **运行时**不通过 chroot、root 或修改宿主内核实现；隔离构建环境可使用 chroot/container，但与 guest 运行无关；
 - 不改变 `targetSdk 28` 和现有机型执行约束。
@@ -345,19 +344,23 @@ Actions artifact 只用于取回和验证，不能依赖其保留期限作为唯
 
 Phase 1A/1B 的测试 harness 直接向独立 runner 传入候选 `AEMU64_QEMU`，不依赖 Phase 2 的自动环境接线。基础/exec 探针未通过前，不接入复杂服务；它们通过也不代表 binder 已可用。
 
-### Phase 1B：实现 Binder 跨位数互操作
+### Phase 1B：ARM32 binder 互操作（按旧 N64 路线）
 
-1. 适配层位置已定为 N64 `bclient.c`（理由见 §5.4）：用最小 ioctl 探针在设备上确认 32 位命令号与结构偏移和各 ROM libbinder 一致，然后在 `bclient.c` 的 guest↔shim 边界按 `g_is32` 实现 32↔64 规整，覆盖 API 24–37 的全部 5 个 `bclient.c` 变体；
-2. 实现 read/write 缓冲区、事务结构、offsets、binder 对象、FD 和指针修正的双向转换；保持现有路径校验和 seccomp；
-3. 所有位数都连接同一个 guest `binderd64`。不得直接启用 SENSES 的独立 `GUEST_BINDER` 服务域；
-4. 至少通过以下互操作探针：
+1. 不做 32↔64 结构转换（依据见 §5.4）：所有位数共用 64 位 binder ABI 和同一个 guest `binderd64` 服务域；不得启用 SENSES 的独立 `GUEST_BINDER` 域。
+2. 为 `g_is32` 保证交回 guest 的指针低于 4 GB，覆盖 API 24–37 的全部 5 个 `bclient.c` 变体：
+   - `binder_mmap` 返回高地址时按低地址 hint 重试，失败返回 `-ENOMEM`；
+   - `balloc` 的大块事务缓冲改用低地址 mmap；
+   - `BR_TRANSACTION_SEC_CTX` 的 `"u:r:su:s0"` 在低地址分配一次；拿不到则不发 SEC_CTX，回落普通 `BR_TRANSACTION`。
+3. 增加一次性 ABI 探针日志：32 位进程首次 `BINDER_WRITE_READ` 时打印“binder uses the 64-bit UAPI”；若看到 `0xc0186201`，`binder_ioctl` 的 `default` 会打印“unsupported binder ioctl 0x…c0186201”，表示该固件不是受支持的 arm64 用户空间组合。
+4. 设备互操作探针（仍需真机验收）：
    - 32 位服务注册，64 位客户端查询并调用；
    - 32 位客户端查询并调用 64 位服务；
    - 双向传递 binder 对象、FD、ashmem 和大事务；
    - 按适用范围覆盖 binder、hwbinder、vndbinder；
-5. 畸形输入、错误 offsets、越界指针、对端死亡和转换失败必须安全报错，不得越界读写宿主地址。
+   - 确认 32 位进程日志中的 ABI 探针为 64 位 UAPI。
+5. 畸形输入、错误 offsets、越界指针和对端死亡必须安全报错，不得越界读写宿主地址；本轮不新增转换路径，原有校验保持不变。
 
-Phase 1B 未通过前，不得进入 Phase 4 的真实音频/媒体服务验收，也不得宣称现有 binder 路径已经兼容 ARM32。
+代码部分已完成；真机互操作探针通过前，不得进入 Phase 4 的真实音频/媒体服务验收，也不得宣称 ARM32 binder 已验收。
 
 ### Phase 2：恢复启动接线与安全回退
 
@@ -412,7 +415,7 @@ ELF64 / 脚本                  → 保持原路径
 - `AEMU64_QEMU` 是否在 exec 环境中继承；
 - signal relay 是否清除被 QEMU 阻塞的 SIGSYS；
 - `/proc/self/task`、`/proc/self/exe` 是否符合 guest 预期；
-- `-B 0` 地址映射是否成立，Phase 1B 的 Binder ABI 适配是否在各版本保持同一 guest 服务域；
+- `-B 0` 地址映射是否成立，Phase 1B 的低地址 binder 兼容是否在各版本保持同一 guest 服务域；
 - ashmem、mmap、FD 和 binder 对象在 32/64 位进程间共享时是否保持布局与生命周期正确；
 - linker namespace 对 `/system/bin`、`/vendor/bin` 的判定是否正确；
 - 各版本新增 syscall 在 QEMU 8.2.4 中是否可用，必要时补最小补丁并验证失败回退。
@@ -472,7 +475,7 @@ ELF64 / 脚本                  → 保持原路径
 - 16 KiB 页宿主，验证 QEMU 和现有 native runner 的装载、映射与对齐；
 - 正常全 64 位固件，确认没有 QEMU 常驻进程和额外行为变化。
 
-完整启动失败时，应先判断是否由 32 位翻译或 Binder ABI 转换引起；不得把已知的 BatteryStats、厂商 zygote 或其他独立问题算作 QEMU 修复失败。
+完整启动失败时，应先判断是否由 32 位翻译或 binder 低地址兼容问题引起；不得把已知的 BatteryStats、厂商 zygote 或其他独立问题算作 QEMU 修复失败。
 
 ### Phase 6：可选硬件 AArch32 加速
 
@@ -497,10 +500,10 @@ ELF64 / 脚本                  → 保持原路径
 - 不自动使用空 StandIn 冒充音频或媒体服务；
 - 不让服务无限重启，不影响同镜像的全 64 位服务。
 
-### 翻译器、ABI 适配层或服务崩溃
+### 翻译器、binder 兼容层或服务崩溃
 
 - 沿用现有服务重启上限；一次性程序记录退出码，不要求驻留；
-- 默认记录 qemu-arm 版本、目标 ELF、适配层位置、退出码/信号和已完成的互操作阶段；
+- 默认记录 qemu-arm 版本、目标 ELF、兼容处理位置、退出码/信号和已完成的互操作阶段；
 - 调试模式下允许 `QEMU_STRACE` 并记录最后 syscall，默认关闭，避免为“最后 syscall”长期保存全量跟踪；
 - 能将问题缩小到单个服务时，不关闭整台 VM 的其他 64 位服务。
 
@@ -548,7 +551,7 @@ ELF64 / 脚本                  → 保持原路径
 - `README.md`：支持范围与 32 位系统组件兼容说明；
 - `AGENTS.md`：修改“32 位无运行路径”和“不得重新生成 32 位资产”的旧约束，同时保留“不得恢复无公开对应源码的旧二进制”；
 - `SystemTrim`、`TreeFixer` 相关注释和中英文案：反映混合位数系统组件的真实依赖与裁剪后果；
-- `memory.md`：记录翻译器来源、版本、哈希、Binder ABI 适配位置、限制和实测结果；
+- `memory.md`：记录翻译器来源、版本、哈希、binder 结构 ABI 的实测依据、低地址兼容位置与限制；
 - 第三方 NOTICE、依赖锁文件与构建清单，明确 SENSES 仅为参考实现而非旧 `libqemu_arm.so` 的对应源码。
 
 ## 12. 建议提交拆分
@@ -560,7 +563,7 @@ ELF64 / 脚本                  → 保持原路径
 5. 按实际修复拆分各 Android 版本的兼容、TreeFixer 和 SystemTrim 调整；
 6. `docs: update 32-bit compatibility support and provenance`。
 
-版本门禁、QEMU 构建、Binder ABI 适配、Kotlin 接线和固件兼容修复不要混成一个提交，以便单独验证和回退。
+版本门禁、QEMU 构建、binder 低地址兼容、Kotlin 接线和固件兼容修复不要混成一个提交，以便单独验证和回退。
 
 ## 13. 一期完成定义
 
@@ -570,7 +573,7 @@ ELF64 / 脚本                  → 保持原路径
 - 不恢复任何无法从公开对应源码重建的旧闭源 `.so`，并明确旧 `libqemu_arm.so` 没有公开对应源码；
 - 无本地 QEMU 编译环境也可通过手动 GitHub Actions 从干净 checkout 重建；arm64 宿主版 qemu-arm 全静态、16 KiB 对齐，构建过程、最小补丁、锁定依赖、许可和本项目对应源码发布方式完整可审计；
 - kernel 24–37 的基础、动态链接、exec 链探针通过；
-- ARM32/arm64 Binder ABI 适配保持同一 guest 服务域，双向服务调用、FD、binder 对象、ashmem 和大事务探针通过；
+- 32 位 guest 的 binder 兼容保持同一 64 位结构 ABI 与 guest 服务域，双向服务调用、FD、binder 对象、ashmem 和大事务探针通过；
 - 32 位 audioserver、mediaserver 和固件内部 dex2oat 按各自功能标准验收，不以进程曾启动代替结果；
 - 翻译器不可用或预检失败时，直接服务明确跳过，间接 exec 尽可能返回 `ENOEXEC`，不引入假服务或无限重启；
 - 不开放纯 32 位固件、32 位 recovery、zygote secondary 或完整 32 位应用支持；
