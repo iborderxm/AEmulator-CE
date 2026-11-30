@@ -666,6 +666,7 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
         char *b1 = PB(0);
         if (P(1)) {
             if (P(1)[0] == '/' && P(1)[1] == 'd') {
+                if (g_is32 && pre(P(1), "/dev/")) { say("aemu64: open dev "); say(P(1)); say("\n"); }
                 if (seq(P(1), "/dev/ashmem")) {
                     return S2(NR_memfd_create, "aemu-ashmem", (a[2] & 02000000) ? 1 : 0);
                 }
@@ -910,6 +911,11 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
     case NR_execve:
         return do_exec(P(0), (char *const *)a[1], (char *const *)a[2]);
     case NR_ioctl:
+        if (((a[1] >> 8) & 0xff) == 'b' && g_is32) {
+            say("aemu64: binder ioctl fd "); hex((u64)a[0]);
+            say(" known "); hex((u64)is_binder_fd((int)a[0]));
+            say(" slots "); hex((u64)g_bfds[0]); say(" "); hex((u64)g_bfds[1]); say("\n");
+        }
         if (((a[1] >> 8) & 0xff) == ASHMEM_MAGIC) return ashmem_ioctl((int)a[0], (u32)a[1], (u64)a[2]);
         if (((a[1] >> 8) & 0xff) == 'E' && is_input_fd((int)a[0])) return input_ioctl((u32)a[1], (u64)a[2]);
         if (((u32)a[1] & 0xffffff00u) == 0x4600) return fb_ioctl((u32)a[1], (u64)a[2]);
