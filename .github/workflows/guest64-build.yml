@@ -44,5 +44,11 @@ jobs:
                 -o "$OUT/binderd64_$tag.so" binderd.c
             )
             "$BIN/llvm-readelf" -h "$OUT/aemu64_$tag.so" | grep -F 'Machine:' | grep -F 'AArch64'
+            "$BIN/llvm-strip" "$OUT/aemu64_$tag.so" "$OUT/binderd64_$tag.so" 2>/dev/null || true
           done
           ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest64-binaries
+          path: ${{ runner.temp }}/guest64
