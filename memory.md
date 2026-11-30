@@ -72,7 +72,9 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 - 历史依据：旧 N64 的 `libqemu_arm.so` 只是翻译器（二进制无 binder 代码）；`native/guest64/<api>/bclient.c` 自初始提交 `e7d4754` 起没有 32 位布局分支。24B/40B/16B 的 32 位 UAPI 只属于已删除的 SENSES `libsensesbinderd.so`（Android 2.3、32 位内核）。
 - 一期只补低地址：`bclient.c` 的 `bmap32` 用于 `binder_mmap` 兜底与 `balloc` 大块分配；`BR_TRANSACTION_SEC_CTX` 的 `"u:r:su:s0"` 在低地址分配一次，失败则回落普通 `BR_TRANSACTION`。`g_is32` 首次 `BINDER_WRITE_READ` 在 guest 日志打印一次 ABI 探针；遇到 `0xc0186201` 会在 `default` 打印 `unsupported binder ioctl` 与命令号。
 - 改动覆盖 5 个 `bclient.c` 变体（`21`→`22/23/24/25`、`26`→`27/28`、`29`→`30`、`31`→`33/34/35`、`36`→`37`），已由 `guest64-build.yml`（NDK 27.2，编译 16 个内核）验证通过（run 46375061454）。
-- 未验收：真机上的 32 位服务↔64 位客户端互调、FD/ashmem/大事务，以及 hwbinder/vndbinder。
+- 真机验收（2026-11-30，AOSP9 GSI / API 28，arm64 手机）：`mediacodec`、`drmserver`、`mediaserver`、`audioserver`、`cameraserver`、`mediadrm` 均由 qemu-arm 启动并保持运行；`service list` 可见 audioserver 注册的 `media.audio_flinger`/`media.audio_policy`，64 位 `dumpsys` 可读取完整状态（32↔64 双向），audioserver 经 hwbinder 打开 64 位 `audio-hal-2-0`（32 位客户端→64 位服务）。日志各打印一次 `32-bit guest: binder uses the 64-bit UAPI`，无 `unsupported binder ioctl`。
+- 真机还暴露两个 QEMU 前置条件（见 `native/qemuarm/patches/`）：Android 隐藏 `mmap_min_addr` 使 `-B 0` 预留失败（需把回退值提到 64 KiB）；`do_ioctl` 对未知命令直接返回 `ENOTTY`，必须转发宿主才能到 seccomp 层。缺任一个，32 位 audioserver 都在 `BINDER_VERSION` 处 abort。
+- 仍未验收：ashmem、大事务的专项探针；vndbinder 无 32 位消费者；32 位 WebView/应用（不在支持范围）。
 
 ### QEMU arm64 重建（32PLAN Phase 1A）
 
@@ -80,6 +82,8 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 - 锁只能由 `qemu-arm-bootstrap.yml` 在真实 arm64 runner 上生成，禁止手编；仅在基线（QEMU 或 Alpine 版本）变更时重跑，审查后提交。
 - `qemu-arm.yml` 只读锁、离线直装锁内 APK 文件，不执行 `apk update`；产物 `libqemu_arm.so` 必须全静态：无 `PT_INTERP`/`DT_NEEDED`、16 KiB 页对齐。
 - 两个 workflow 都是 `workflow_dispatch`；GitHub 只 dispatch 默认分支上存在的工作流。
+- 产物拆分为小/大两类：`qemu-arm-bin-<sha>-<run>`（约 2 MB，二进制+清单+锁+许可，供设备迭代）；`qemu-arm-sources-<sha>-<run>`（约 566 MB，仅审计）。`qemu-arm-bootstrap*` 同样拆分；完整源码归档仍由 workflow 校验条目。
+- QEMU 补丁经 `native/qemuarm/patches/series` 用 `patch -p1` 应用，补丁文本随源码归档；不要绕过 series 直接改源码目录。
 
 ## 4. 已知问题与限制
 
@@ -139,6 +143,7 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - **2026-11-30**：Phase 1A 闭环。`qemu-arm-bootstrap.yml` 在真实 `ubuntu-24.04-arm` 上生成 `dependencies.lock`（159 包、aports `9d9c124`、171 行，`PACKAGE_COUNT` 与 P 行数一致），构建出全静态 `libqemu_arm.so`（ELF64 AArch64 static-pie，无 `PT_INTERP`/`DT_NEEDED`，2 段 PT_LOAD，最小对齐 `0x4000`，`qemu-arm version 8.2.4`）。锁已提交 `1ca2a59`；抽样 musl/libcurl/py3-pip 的 SHA-256 与 CDN 实下载逐一相符。随后 `qemu-arm.yml` 只读该锁完成离线复现（不跑 `apk update`，2m38s 全绿），证明锁可自洽复现二进制。
 - **2026-11-30**：修正 Phase 1B 设计错误并实现低地址兼容。核对 AOSP（`TARGET_USES_64_BIT_BINDER`；`ANDROID_BINDER_IPC_32BIT depends on !64BIT`；`AndroidKernel.mk` 仅在 `KERNEL_ARCH=arm64` + `TARGET_ARCH=arm` 时强制 32 位 binder）与历史提交：旧 `libqemu_arm.so` 无 binder 代码，`bclient.c` 自 `e7d4754` 起无 32 位分支，24/40/16 字节只存在于 `sensesbinderd.c`（Android 2.3 32 位内核）。结论：arm64 固件的 32 位进程使用 64 位 binder ABI，不做 32↔64 结构转换。按旧 N64 路线在 5 个 `bclient.c` 变体中加入 `bmap32`（`binder_mmap` 兜底、`balloc` 大块）、SEC_CTX 低地址字符串与一次性 ABI 探针日志；32PLAN §5.4/Phase 1B 及全篇“ABI 适配”表述已同步修正。
 - **2026-11-30**：Phase 1A 期间多处 CI 修复（均已推送 `no32`）：脚本可执行位、aports 改 GitHub 镜像、`apk upgrade -a` 对齐索引、`apk info -v` 格式、staging 补 `build-android.sh`、musl `_LARGEFILE64_SOURCE`、link map 路径 canonicalize 与伪 `LOAD` 行、校验/上传步骤的产物路径与 root 产物权限。另新增只含 lock+manifest 的小 artifact `qemu-arm-bootstrap-review`，便于审查而无需下 567 MB 大包。
+- **2026-11-30**：Phase 1B 真机验收通过（AOSP9 GSI / API 28，arm64 手机，镜像 `f9zriz`）。`mediacodec`、`drmserver`、`mediaserver`、`audioserver`、`cameraserver`、`mediadrm` 六个 32 位服务由 qemu-arm 启动并常驻；`service list` 含 `media.audio_flinger`/`media.audio_policy`；64 位 `dumpsys media.audio_flinger`/`media.audio_policy` 读取完整状态（Output thread、HAL frame count 1024、Primary Output 13、Hardware status 0），audioserver 经 hwbinder 打开 64 位 `audio-hal-2-0`，验证 32→64 注册、64→32 调用与 32 位→64 位 HAL。每个 32 位进程打印一次 `32-bit guest: binder uses the 64-bit UAPI`，无 `unsupported binder ioctl`。真机暴露并修复两个 QEMU 前置条件：`0001-linux-user-android-mmap-min-addr.patch`（Android 隐藏 `mmap_min_addr`，`-B 0` 预留失败，回退值提到 64 KiB）与 `0002-linux-user-forward-unknown-ioctls.patch`（`do_ioctl` 未知命令原样转发宿主，否则 binder ioctl 到不了 seccomp 层）。`qemu-arm.yml`/`qemu-arm-bootstrap.yml` 产物拆分为 `*-bin-*`（约 2 MB）与 `*-sources-*`（约 566 MB）。补丁版 `libqemu_arm.so` 已提交 `9c4f69e`（sha256 `d209a70a…`，与 CI 一致）。仍未做专项探针：ashmem、大事务、vndbinder。
 
 ## 7. 待办
 
@@ -146,8 +151,8 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - 找同时含 32 位应用/跨分区同名应用的镜像，验证 `apps32` 去重与缓存匹配。
 - 为 `AppTrim`、`FirmwareExport` 的路径与过滤逻辑补单元测试。
 - 把仓库默认分支从 `no32` 改回 `main`（PAT 无 admin 权限，须 Web UI 操作）；仅当需要 dispatch qemu-arm 工作流时才临时切到 `no32`，用完即还原。
-- Phase 1B 设备验收：真机确认 32 位进程日志中的 ABI 探针为 64 位 UAPI，并跑通 32 位服务↔64 位客户端、FD/ashmem/大事务、binder/hwbinder/vndbinder；代码已推送 no32 并通过 `guest64-build.yml` 编译检查（run 46375061454）。
-- 提交 `AGENTS.md`、本文件与 32PLAN 的未提交文档变更（Phase 0/1A 的代码与工作流已提交）。
+- Phase 1B 设备验收（2026-11-30 已通过音频服务部分）：32 位服务↔64 位客户端、32 位客户端↔64 位 HAL 已跑通；剩余 ashmem、大事务、vndbinder 专项探针。
+- 排查 `guestShell` 经 `/system/bin/sh` 执行 guest 二进制时报 `can't execute: Read-only file system`（不影响本次验收，可绕过）。
 
 ## 8. 与代理记忆的关系
 

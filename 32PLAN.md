@@ -169,7 +169,7 @@ binder 结构 ABI 由固件的内核/产品位宽决定，不是由进程位数�
 
 兼容处理的位置（Phase 1B 调查结论）：**放在 N64 `bclient.c`，不放 QEMU ioctl 前端**。理由：
 
-- binder ioctl 不经过 QEMU 的命令分发：每个 guest 进程装一次 seccomp 过滤器，exec 进 qemu-arm 后仍保留（`run64.c`），guest 的 binder ioctl 直接被 SIGSYS 陷阱捕获并交给同一套 `bclient.c` 的 `binder_ioctl`；QEMU 只中转被立即拦截的原始 syscall。
+- binder ioctl **会**经过 QEMU 的 `do_ioctl` 命令表：不在表内的请求 QEMU 直接返回 `ENOTTY`，不产生宿主 syscall（QEMU 8.2.4 `linux-user/syscall.c`）。所以还需一个 QEMU 补丁，把未列出的 ioctl 原样转发宿主；转发后仍由 seccomp 过滤器捕获（过滤器在 exec 进 qemu-arm 后保留，见 `run64.c`），交给同一套 `bclient.c` 的 `binder_ioctl`。2026-11-30 真机验证确认：没有该补丁时 32 位 `audioserver` 的 `BINDER_VERSION` 得到 `ENOTTY` 并 abort。
 - `qemu-arm -B 0` 使 guest 虚地址等于宿主虚地址，`bclient.c` 可直接解引用 guest 指针；32 位 guest 的差别只是它只能寻址低 4 GB。
 - shim↔daemon 线协议（`bproto.h` 的 `c_hdr`/`c_txn`/`d_hdr`）带显式 64 位尺寸，与位数无关 → `binderd64` 完全不改，所有位数连同一个守护进程和服务域，天然满足“不得引入独立 SENSES `GUEST_BINDER` 域”的约束。
 - `g_is32` 已在共享编译单元中可用（`bclient.c` 被 `run64.c` 直接 `#include`）。
@@ -189,6 +189,15 @@ binder 结构 ABI 由固件的内核/产品位宽决定，不是由进程位数�
 - binder client 对 QEMU 地址映射的处理。
 
 实施前先对 kernel 24–37 的 `run64.c` 和 `bclient.c` 做矩阵审计，不要假设各版本文件完全同步。
+
+### 5.6 QEMU 补丁（Phase 2 真机验证新增）
+
+QEMU 本身需要两处补丁，位于 `native/qemuarm/patches/`，由 `build-inner.sh` 用 `patch -p1` 应用到 8.2.4 源码，构建时随源码归档：
+
+- `0001-linux-user-android-mmap-min-addr.patch`：Android 的 SELinux 拒绝应用读取 `/proc/sys/vm/mmap_min_addr`，QEMU 回退到 1 个 4 KiB 页。`-B 0` 需要从该地址开始预留整个 32 位空间，内核以 EPERM 拒绝低地址，QEMU 把 EPERM 误报为 “requires virtual address space that is in use”。回退值提高到 64 KiB（arm64 内核默认，且不低于 Android 的任何实际值）。
+- `0002-linux-user-forward-unknown-ioctls.patch`：`do_ioctl` 命令表未列出的请求按内核语义原样转发宿主，而不是直接返回 `ENOTTY`。binder 的 ioctl 不在 QEMU 命令表内，必须转发后才能被 seccomp 兼容层看到。
+
+`qemu-arm.yml` 把产物拆成 `qemu-arm-bin-<sha>-<run>`（约 2 MB，含二进制、清单、锁、许可，供设备迭代）与 `qemu-arm-sources-<sha>-<run>`（约 566 MB，仅审计用）；`qemu-arm-bootstrap.yml` 同样拆成 `qemu-arm-bootstrap-bin` 与 `qemu-arm-bootstrap-sources`。
 
 ## 6. 目标运行架构
 
@@ -352,15 +361,17 @@ Phase 1A/1B 的测试 harness 直接向独立 runner 传入候选 `AEMU64_QEMU`�
    - `balloc` 的大块事务缓冲改用低地址 mmap；
    - `BR_TRANSACTION_SEC_CTX` 的 `"u:r:su:s0"` 在低地址分配一次；拿不到则不发 SEC_CTX，回落普通 `BR_TRANSACTION`。
 3. 增加一次性 ABI 探针日志：32 位进程首次 `BINDER_WRITE_READ` 时打印“binder uses the 64-bit UAPI”；若看到 `0xc0186201`，`binder_ioctl` 的 `default` 会打印“unsupported binder ioctl 0x…c0186201”，表示该固件不是受支持的 arm64 用户空间组合。
-4. 设备互操作探针（仍需真机验收）：
-   - 32 位服务注册，64 位客户端查询并调用；
-   - 32 位客户端查询并调用 64 位服务；
-   - 双向传递 binder 对象、FD、ashmem 和大事务；
-   - 按适用范围覆盖 binder、hwbinder、vndbinder；
-   - 确认 32 位进程日志中的 ABI 探针为 64 位 UAPI。
+4. 设备互操作探针（2026-11-30 在 AOSP9 GSI、API 28 真机通过）：
+   - 32 位服务注册，64 位客户端查询并调用：`service list` 含 audioserver 注册的 `media.audio_flinger`、`media.audio_policy`，64 位 `dumpsys` 取得完整 AudioFlinger/AudioPolicy 状态；
+   - 32 位客户端调用 64 位服务：audioserver 经 hwbinder 打开 64 位 `audio-hal-2-0`，`dumpsys` 显示 HAL 流（Primary Output、HAL frame count 1024、Hardware status 0）；
+   - binder 对象与 FD 随音频服务调用往返；ashmem 与大事务的专项探针仍待补（当前服务路径未覆盖）；
+   - binder、hwbinder 已验证；vndbinder 尚无 32 位消费者；
+   - 探针日志：32 位服务首次 `BINDER_WRITE_READ` 各打印一次 `32-bit guest: binder uses the 64-bit UAPI`，日志中无 `unsupported binder ioctl`。
+
+   同时确认 `mediaserver`、`cameraserver`、`mediadrm`、`drmserver`、`mediacodec` 均由 qemu-arm 启动并保持运行（有 binder 流量），但未做各自客户端的专项调用。
 5. 畸形输入、错误 offsets、越界指针和对端死亡必须安全报错，不得越界读写宿主地址；本轮不新增转换路径，原有校验保持不变。
 
-代码部分已完成；真机互操作探针通过前，不得进入 Phase 4 的真实音频/媒体服务验收，也不得宣称 ARM32 binder 已验收。
+代码与最小 Phase 2 接线（`GuestRunner` 设置 `AEMU64_QEMU`、`GuestVm` 放行 ELF32/EM_ARM）已完成；AOSP9 真机通过音频服务的双向互操作，可以进入 Phase 4 的音频/媒体服务验收。ashmem、大事务与 vndbinder 的专项探针仍未补，不应把这三项列为已验收。
 
 ### Phase 2：恢复启动接线与安全回退
 
