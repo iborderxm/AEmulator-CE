@@ -27,9 +27,13 @@ printf '== Install exact locked APK files without network access ==\n'
 set -- /root/downloads/packages/*/*.apk
 [ -f "$1" ] || fail "no locked APK files were copied into the chroot"
 apk add --no-network --no-cache "$@"
+# `apk info -v <name>` prints "name-version - description", which does not match
+# the clean "name-version" lines the bootstrap recorded from `apk info -v` (no
+# args). Snapshot the same clean listing and grep it to stay format-consistent.
+apk info -v > /tmp/installed-verify
 while IFS="$TAB" read -r kind repo name version origin commit license sha256 url; do
     [ "$kind" = P ] || continue
-    apk info -v "$name" | grep -Fx "$name-$version" >/dev/null || \
+    grep -Fx "$name-$version" /tmp/installed-verify >/dev/null || \
         fail "installed package mismatch: expected $name-$version"
 done < "$AEMU/dependencies.lock"
 
