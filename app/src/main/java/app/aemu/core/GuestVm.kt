@@ -762,9 +762,20 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             return
         }
         if (svc.name == "zygote_secondary" || svc.argv.first().substringAfterLast('/') in N64_SKIP) return
-        if (!runsNatively(File(paths.root, svc.argv.first().removePrefix("/")))) {
-            log("· ${svc.name}: 32-bit program, skipped by the native arm64 engine")
-            return
+        val program = File(paths.root, svc.argv.first().removePrefix("/"))
+        if (!runsNatively(program)) {
+            when {
+                isArm32(program) && guestRunner.translator != null ->
+                    log("· ${svc.name}: 32-bit ARM program via qemu-arm")
+                isArm32(program) -> {
+                    log("· ${svc.name}: 32-bit ARM program, no translator, skipping")
+                    return
+                }
+                else -> {
+                    log("· ${svc.name}: 32-bit program, unsupported machine type, skipping")
+                    return
+                }
+            }
         }
         val extra = LinkedHashMap<String, String>()
         for ((sock, mode) in svc.sockets) extra["DHD_SOCK_$sock"] = "${paths.socket(sock).absolutePath},$mode"
@@ -796,6 +807,15 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         f.inputStream().use { i ->
             val b = ByteArray(5)
             i.read(b) == 5 && ((b[0] == 0x7f.toByte() && b[4] == 2.toByte()) || b[0] == 0x23.toByte())
+        }
+    }.getOrDefault(false)
+
+    /** a 32-bit ARM ELF (the firmware's audioserver, mediaserver, …) */
+    private fun isArm32(f: File): Boolean = runCatching {
+        f.inputStream().use { i ->
+            val b = ByteArray(20)
+            i.read(b) == 20 && b[0] == 0x7f.toByte() && b[4] == 1.toByte() &&
+                (b[18].toInt() and 0xff) == 40 && b[19] == 0.toByte()   // EM_ARM
         }
     }.getOrDefault(false)
 

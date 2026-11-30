@@ -35,6 +35,20 @@ class GuestRunner(
     val kernel: Kernel64 get() = Kernel64.forApi(img.api)
     val qemu: File get() = paths.nativeBin(kernel.runner)
 
+    /** qemu-arm for the firmware's 32-bit ARM programs: the Phase 1A static translator, shipped as a native library. */
+    val translator: File? by lazy {
+        val f = paths.nativeBin("libqemu_arm.so")
+        if (elf64Arm(f)) f else null
+    }
+
+    private fun elf64Arm(f: File): Boolean = runCatching {
+        f.inputStream().use { i ->
+            val b = ByteArray(20)
+            i.read(b) == 20 && b[0] == 0x7f.toByte() && b[4] == 2.toByte() && b[5] == 1.toByte() &&
+                (b[18].toInt() and 0xff) == 0xb7 && b[19] == 0.toByte()   // EM_AARCH64
+        }
+    }.getOrDefault(false)
+
     fun cmdline(argv: List<String>): List<String> {
         val prog = argv.first()
         return listOf(qemu.absolutePath, prog) + argv
@@ -74,6 +88,7 @@ class GuestRunner(
         }
         e["HOME"] = "/data"; e["TMPDIR"] = "/data/local/tmp"; e["TZ"] = "UTC"
         e["AEMU64_ROOT"] = paths.root.absolutePath
+        translator?.let { e["AEMU64_QEMU"] = it.absolutePath }
         e["AEMU64_PROPS"] = paths.props.absolutePath
         e["AEMU64_BINDER"] = paths.binderSock.absolutePath
         if (kernel.treble) {
