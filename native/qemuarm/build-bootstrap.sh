@@ -118,5 +118,9 @@ if [ ! -f "$ALP/root/out/libqemu_arm.so" ]; then
 	fail "build did not produce /root/out/libqemu_arm.so"
 fi
 cp -a "$ALP/root/out/." "$OUT/"
+# The bootstrap runs as root; make outputs readable (and the binary
+# executable) by the invoking user so non-root CI steps can verify/upload.
+chmod -R a+rX "$OUT"
+[ -f "$OUT/libqemu_arm.so" ] && chmod a+rx "$OUT/libqemu_arm.so"
 printf 'bootstrap outputs in %s\n' "$OUT"
 ls -la "$OUT"

@@ -56,7 +56,6 @@ jobs:
           grep -c '^P	' "$artifact/dependencies.lock"
           echo "--- binary ---"
           python3 "${{ github.workspace }}/native/qemuarm/verify-elf.py" "$artifact/libqemu_arm.so"
-          chmod +x "$artifact/libqemu_arm.so"
           "$artifact/libqemu_arm.so" --version
 
       - name: Upload bootstrap artifact (review dependencies.lock before committing)
