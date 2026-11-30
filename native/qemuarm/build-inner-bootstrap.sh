@@ -26,7 +26,9 @@ fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 QEMU_VERSION=8.2.4
 ALPINE_BRANCH=v3.20
 APORTS_BRANCH=3.20-stable
-APORTS_REPOSITORY=${APORTS_REPOSITORY:-https://gitlab.alpinelinux.org/alpine/aports}
+# Use the GitHub mirror: GitHub Actions runners are blocked by gitlab.alpinelinux.org
+# with HTTP 418 on ls-remote/clone; the mirror tracks the same refs (verified).
+APORTS_REPOSITORY=${APORTS_REPOSITORY:-https://github.com/alpinelinux/aports}
 CDN=https://dl-cdn.alpinelinux.org/alpine
 
 QEMU_URL=https://download.qemu.org/qemu-8.2.4.tar.xz

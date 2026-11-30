@@ -108,7 +108,7 @@ chroot "$ALP" /usr/bin/env -i \
 	QEMU_SHA256="$QEMU_SHA256" \
 	ALPINE_ROOTFS="$ALPINE_ROOTFS" \
 	ALPINE_ROOTFS_SHA256="$ALPINE_ROOTFS_SHA256" \
-	APORTS_REPOSITORY="${APORTS_REPOSITORY:-https://gitlab.alpinelinux.org/alpine/aports}" \
+	APORTS_REPOSITORY="${APORTS_REPOSITORY:-https://github.com/alpinelinux/aports}" \
 	QEMUARM_OFFLINE=0 \
 	/bin/sh /root/aemu/build-inner-bootstrap.sh
 
