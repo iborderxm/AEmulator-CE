@@ -236,6 +236,7 @@ static int is_ashmem_fd(int fd) {
 }
 
 static long ashmem_ioctl(int fd, u32 cmd, u64 arg) {
+    if (g_is32) { say("aemu64: [32-bit probe] ashmem_ioctl fd="); say(utoa(fd, (char[24]){0})); say(" cmd="); hex(cmd); say(" arg="); hex(arg); say("\n"); }
     switch (cmd & 0xff) {
     case 1: return 0;                                               // SET_NAME
     case 2: if (arg) *(char *)arg = 0; return 0;                    // GET_NAME
@@ -667,9 +668,15 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
         if (P(1)) {
             if (P(1)[0] == '/' && P(1)[1] == 'd') {
                 if (seq(P(1), "/dev/ashmem")) {
-                    return S2(NR_memfd_create, "aemu-ashmem", (a[2] & 02000000) ? 1 : 0);
+                    long r = S2(NR_memfd_create, "aemu-ashmem", (a[2] & 02000000) ? 1 : 0);
+                    if (g_is32 && r > 0) { say("aemu64: [32-bit probe] open /dev/ashmem fd="); say(utoa(r, (char[24]){0})); say("\n"); }
+                    return r;
                 }
-                if (seq(P(1), "/dev/binder") || seq(P(1), "/dev/hwbinder") || seq(P(1), "/dev/vndbinder")) return binder_open(a[2], P(1));
+                if (seq(P(1), "/dev/vndbinder")) {
+                    if (g_is32) say("aemu64: [32-bit probe] open /dev/vndbinder\n");
+                    return binder_open(a[2], P(1));
+                }
+                if (seq(P(1), "/dev/binder") || seq(P(1), "/dev/hwbinder")) return binder_open(a[2], P(1));
                 if (pre(P(1), "/dev/input/event")) return input_open(a[2]);
             }
             u64 pl = slen(P(1));
@@ -933,6 +940,11 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
                 S3(NR_mprotect, r, a[1], 1);
                 return r;
             }
+        }
+        if ((int)a[4] >= 0 && is_ashmem_fd((int)a[4])) {
+            long r = S6(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+            if (g_is32) { say("aemu64: [32-bit probe] ashmem mmap addr="); hex((u64)r); say(" size="); hex((u64)a[1]); say("\n"); }
+            return r;
         }
         return S6(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
     case NR_mount: case NR_umount2: case NR_chroot: case NR_capset: case NR_setgroups: case NR_unshare: return 0;

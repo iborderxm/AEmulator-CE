@@ -163,6 +163,7 @@ static long binder_open(long flags, const char *dev_name) {
         else if (seq(dev_name, "/dev/vndbinder") && g_vndbsock[0]) target_sock = g_vndbsock;
     }
     if (!target_sock[0]) return -ENOENT;
+    if (g_is32 && target_sock == g_vndbsock) say("aemu64: [32-bit probe] binder_open /dev/vndbinder -> g_vndbsock\n");
     int pid = (int)S0(NR_getpid);
     if (g_bpid != pid) {                        // a fresh process (or a fork child): nothing is inherited
         memset(g_bth, 0, sizeof g_bth); memset(g_bfds, 0, sizeof g_bfds);
