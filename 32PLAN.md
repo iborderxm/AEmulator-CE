@@ -373,6 +373,10 @@ Phase 1A/1B 的测试 harness 直接向独立 runner 传入候选 `AEMU64_QEMU`�
 
 **Phase 1B 全部探针通过**。代码与最小 Phase 2 接线（`GuestRunner` 设置 `AEMU64_QEMU`、`GuestVm` 放行 ELF32/EM_ARM）已完成；AOSP9 真机通过 32→64 注册、64→32 调用、32 位→64 位 HAL、ashmem 共享内存、vndbinder vendor 服务连接。可以进入 Phase 4 的音频/媒体服务验收。
 
+2026-11-30 API 28 真机回归补记：AudioFlinger dump 曾因 `bclient` 在 `BC_FREE_BUFFER` 未关闭接收 FD 而等待 pipe EOF 至超时；已在事务缓冲区释放路径补齐 FD 收尾。连续 5 次 dump 均 0–1 秒返回、无 `DUMP TIMEOUT`，64 位音频 HAL 的 FD 在测试前后完全一致，AudioPolicy 对照通过。该结果仅证明跨位数 dump 与 FD 生命周期修复，不代替 Phase 4 的实际音频播放验收。
+
+2026-11-30 mediacodec 补记：32 位 `android.hardware.media.omx@1.0-service` 在 vndbinder 打开后 abort 的直接原因是 QEMU 8.2.4 将 libminijail 的 `PR_SET_SECCOMP` 返回为 `EINVAL`，调用根本未到引擎。提交 `bbe2c4c` 的补丁仅把该请求转发给现有 seccomp 前端，由引擎在不移除外层过滤的前提下处理 guest 第二层过滤。ARM64 CI run `46414429590` 通过，产物 SHA-256 `fefa7c8e…`；干净启动中 mediacodec 常驻、无 seccomp failure/SIGABRT，AudioFlinger/AudioPolicy 查询及 AudioFlinger dump 通过。该结果不代替 Phase 4 的实际解码验收。
+
 ### Phase 2：恢复启动接线与安全回退
 
 #### `GuestRunner.kt`

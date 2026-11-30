@@ -948,7 +948,7 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
         }
         return S6(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
     case NR_mount: case NR_umount2: case NR_chroot: case NR_capset: case NR_setgroups: case NR_unshare: return 0;
-    case NR_prctl: return 0;                    // only PR_CAPBSET_DROP gets here
+    case NR_prctl: return 0;                    // accepted guest process policy; the engine's outer seccomp filter stays active
     case NR_timerfd_create: {                   // the *_ALARM clocks need CAP_WAKE_ALARM, vendor clocks (power-off alarm)
         long r = S2(nr, a[0], a[1]);            // do not exist here: the plain clocks tick the same
         if (r < 0) r = S2(nr, a[0] == 9 ? 7 : 0, a[1]);

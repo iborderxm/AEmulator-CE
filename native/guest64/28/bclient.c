@@ -46,7 +46,9 @@ static struct bth { int tid, bfd, sock; char *scratch; } g_bth[NTH];
 #define SCRATCH (INLINE_MAX + 8192)
 
 // buffers of delivered transactions live in the area the guest mapped from the binder descriptor
-struct bhdr { u64 size, id; u32 used, big; u64 pad; };
+// Received descriptors are copied after the payload and closed when the guest frees the buffer,
+// matching the kernel driver's BINDER_TYPE_FD/BINDER_TYPE_FDA buffer-release semantics.
+struct bhdr { u64 size, id, fd_offset, nfds; u32 used, big; u64 pad; };
 static u64 g_bmap, g_bmap_size;
 static volatile int g_block;
 static int g_abi_logged;                        // the guest's binder ABI was reported once
@@ -70,7 +72,7 @@ static long bmap32(u64 addr, u64 len, long flags) {
     return -ENOMEM;
 }
 
-static void *balloc(u64 n, u64 id) {
+static void *balloc(u64 n, u64 id, u64 fd_offset, u64 nfds) {
     n = (n + 15) & ~15UL;
     block();
     if (g_bmap) {
@@ -85,7 +87,7 @@ static void *balloc(u64 n, u64 id) {
                         r->size = h->size - n - sizeof *h; r->used = 0; r->big = 0;
                         h->size = n;
                     }
-                    h->used = 1; h->big = 0; h->id = id;
+                    h->used = 1; h->big = 0; h->id = id; h->fd_offset = fd_offset; h->nfds = nfds;
                     bunlock();
                     return h + 1;
                 }
@@ -98,13 +100,15 @@ static void *balloc(u64 n, u64 id) {
     long mm = g_is32 ? bmap32(0, total, 0) : (long)S6(NR_mmap, 0, total, 3, 0x22, -1, 0);
     struct bhdr *h = (struct bhdr *)mm;
     if ((u64)h >= (u64)-4095) return 0;
-    h->size = total; h->used = 1; h->big = 1; h->id = id;
+    h->size = total; h->used = 1; h->big = 1; h->id = id; h->fd_offset = fd_offset; h->nfds = nfds;
     return h + 1;
 }
 
 static u64 bfree(u64 ptr) {
     struct bhdr *h = (struct bhdr *)ptr - 1;
     u64 id = h->id;
+    int *fds = (int *)(ptr + h->fd_offset);
+    for (u64 i = 0; i < h->nfds; i++) S1(NR_close, fds[i]);
     if (h->big) S2(NR_munmap, h, h->size);
     else { block(); h->used = 0; bunlock(); }
     return id;
@@ -304,13 +308,19 @@ static long bread(struct bth *t, struct bwr *w) {
     memcpy(out, t->scratch, h.br_size); out = (u32 *)((char *)out + h.br_size);
     if (h.flags & F_TXN) {
         u64 dsz = A8(h.data_size), total = dsz + h.offsets_size + h.extra_size;
-        char *buf = balloc(total ? total : 8, h.id);
-        if (!buf) return -ENOMEM;
+        u64 fd_offset = total ? total : 8;
+        u64 nfds_stored = (u64)nfds - !!(h.flags & F_BIG);  // the large-payload memfd is closed after pread
+        char *buf = balloc(fd_offset + nfds_stored * sizeof(int), h.id, fd_offset, nfds_stored);
+        if (!buf) {
+            for (int i = 0; i < nfds; i++) S1(NR_close, fds[i]);
+            return -ENOMEM;
+        }
         if (h.flags & F_BIG) {
             u64 got = 0;
             while (got < total) { long k = S4(NR_pread64, fds[0], buf + got, total - got, got); if (k <= 0) break; got += (u64)k; }
             S1(NR_close, fds[0]); fds++; nfds--;
         } else memcpy(buf, t->scratch + h.br_size, total);
+        if (nfds) memcpy(buf + fd_offset, fds, (u64)nfds * sizeof(int));
         u64 *offs = (u64 *)(buf + dsz), no = h.offsets_size / 8; int k = 0;
         char *sg = (char *)(offs + no), *sgend = buf + total;
         for (u64 i = 0; i < no; i++) {
