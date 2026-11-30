@@ -55,7 +55,7 @@ jobs:
           echo "--- package lines ---"
           grep -c '^P	' "$artifact/dependencies.lock"
           echo "--- binary ---"
-          python3 "$artifact/verify-elf.py" "$artifact/libqemu_arm.so"
+          python3 "${{ github.workspace }}/native/qemuarm/verify-elf.py" "$artifact/libqemu_arm.so"
           chmod +x "$artifact/libqemu_arm.so"
           "$artifact/libqemu_arm.so" --version
 
@@ -68,7 +68,6 @@ jobs:
             out/qemu-arm-bootstrap/BUILD-MANIFEST.txt
             out/qemu-arm-bootstrap/dependencies.lock
             out/qemu-arm-bootstrap/licenses/
-            out/qemu-arm-bootstrap/qemu-8.2.4-sources/
-            out/qemu-arm-bootstrap/alpine-sources/
+            out/qemu-arm-bootstrap/qemu-arm-sources.tar.gz
           if-no-files-found: error
           retention-days: 30
