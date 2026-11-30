@@ -92,6 +92,10 @@ done
 
 printf '== bootstrap: install build toolchain from network (only unpinned step) ==\n'
 apk update -q
+# Bring the minirootfs base set up to the pinned index versions. The minirootfs
+# ships older base packages (e.g. apk-tools) whose versions are absent from the
+# current index, so enumerate-installed would fail to resolve them otherwise.
+apk upgrade -q -a
 # shellcheck disable=SC2086
 apk add -q $TOOLCHAIN
 
