@@ -58,7 +58,17 @@ jobs:
           python3 "${{ github.workspace }}/native/qemuarm/verify-elf.py" "$artifact/libqemu_arm.so"
           "$artifact/libqemu_arm.so" --version
 
-      - name: Upload bootstrap artifact (review dependencies.lock before committing)
+      - name: Upload review artifact (lock + manifest only, ~few KB)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qemu-arm-bootstrap-review
+          path: |
+            out/qemu-arm-bootstrap/dependencies.lock
+            out/qemu-arm-bootstrap/BUILD-MANIFEST.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload bootstrap artifact (binary + sources, ~600 MB)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qemu-arm-bootstrap
