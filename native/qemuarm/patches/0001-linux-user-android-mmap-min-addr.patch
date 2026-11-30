@@ -1,0 +1,40 @@
+From: AEmulator CE <noreply@aemulator.invalid>
+Subject: linux-user: raise the mmap_min_addr fallback so -B 0 works on Android
+
+Android's SELinux policy denies /proc/sys/vm/mmap_min_addr to applications,
+so QEMU cannot read the real value and falls back to one host page.  With
+-B 0 (an identity guest mapping, which AEmulator CE needs for binder and
+ashmem) QEMU reserves the guest address space with MAP_FIXED_NOREPLACE
+starting at that fallback.  The kernel rejects the low page with EPERM and
+QEMU exits with "requires virtual address space that is in use", which hides
+the real reason.
+
+The value is never below 32 KiB on Android, and 64 KiB is the arm64 kernel
+default, so use 64 KiB as the floor.
+
+This patch is part of AEmulator CE's reproducible qemu-arm build and is
+distributed under the GNU General Public License version 2, like the rest of
+QEMU.
+---
+ linux-user/main.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -902,9 +902,15 @@ int main(int argc, char **argv, char **envp)
+     /*
+      * We prefer to not make NULL pointers accessible to QEMU.
+      * If we're in a chroot with no /proc, fall back to 1 page.
++     *
++     * [AEmulator CE] Android denies /proc/sys/vm/mmap_min_addr to applications,
++     * so the read above fails and this fallback runs.  The real minimum there is
++     * never below 32 KiB; starting the identity map (-B 0) at one 4 KiB page
++     * makes the kernel refuse the reservation with EPERM.  Use 64 KiB, the
++     * arm64 kernel default, as the floor.  Distributed under the GNU GPL v2.
+      */
+     if (mmap_min_addr == 0) {
+-        mmap_min_addr = qemu_host_page_size;
++        mmap_min_addr = qemu_host_page_size > 0x10000 ? qemu_host_page_size : 0x10000;
+         qemu_log_mask(CPU_LOG_PAGE,
+                       "host mmap_min_addr=0x%lx (fallback)\n",
+                       mmap_min_addr);

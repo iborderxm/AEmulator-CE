@@ -1,4 +1,4 @@
 # Patches are applied in this order with patch -p1 against pristine QEMU 8.2.4.
-# Initial Phase 1A intentionally uses unmodified upstream QEMU.
-# Every future patch must carry its source, reason, date, and prominent notices
+# Every patch must carry its source, reason, date, and prominent notices
 # in each modified file as required by the applicable license.
+0001-linux-user-android-mmap-min-addr.patch

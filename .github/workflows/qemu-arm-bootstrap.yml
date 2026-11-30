@@ -68,15 +68,22 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload bootstrap artifact (binary + sources, ~600 MB)
+      - name: Upload the translator and manifests (small, for device iteration)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: qemu-arm-bootstrap
+          name: qemu-arm-bootstrap-bin
           path: |
             out/qemu-arm-bootstrap/libqemu_arm.so
             out/qemu-arm-bootstrap/BUILD-MANIFEST.txt
             out/qemu-arm-bootstrap/dependencies.lock
             out/qemu-arm-bootstrap/licenses/
-            out/qemu-arm-bootstrap/qemu-arm-sources.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload the source archive separately (large, for auditing only)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qemu-arm-bootstrap-sources
+          path: out/qemu-arm-bootstrap/qemu-arm-sources.tar.gz
           if-no-files-found: error
           retention-days: 30
