@@ -49,9 +49,26 @@ static struct bth { int tid, bfd, sock; char *scratch; } g_bth[NTH];
 struct bhdr { u64 size, id; u32 used, big; u64 pad; };
 static u64 g_bmap, g_bmap_size;
 static volatile int g_block;
+static int g_abi_logged;                        // the guest's binder ABI was reported once
 
 static void block(void) { while (__atomic_exchange_n(&g_block, 1, __ATOMIC_ACQUIRE)) S0(NR_sched_yield); }
 static void bunlock(void) { __atomic_store_n(&g_block, 0, __ATOMIC_RELEASE); }
+
+// A 32-bit guest can hold only pointers below 4 GB, so every buffer it will read has to live there.
+// The hint is advisory (no MAP_FIXED): when the guest already uses that place the kernel moves the
+// mapping, and a mapping that still came back above 4 GB is retried at the next hint.
+static long bmap32(u64 addr, u64 len, long flags) {
+    static const u64 hint[] = { 0x30000000UL, 0x34000000UL, 0x38000000UL, 0x3c000000UL };
+    long m = S6(NR_mmap, addr, len, 3, 0x22 | (flags & 0x10), -1, 0);
+    if (m < 0 || (u64)m < 0x100000000UL) return m;
+    S2(NR_munmap, m, len);                      // the kernel ignored the hint: try the low ones ourselves
+    for (int i = 0; i < 4; i++) {
+        m = S6(NR_mmap, hint[i], len, 3, 0x22, -1, 0);
+        if (m >= 0 && (u64)m < 0x100000000UL) return m;
+        if (m >= 0) S2(NR_munmap, m, len);
+    }
+    return -ENOMEM;
+}
 
 static void *balloc(u64 n, u64 id) {
     n = (n + 15) & ~15UL;
@@ -78,7 +95,8 @@ static void *balloc(u64 n, u64 id) {
     }
     bunlock();
     u64 total = (n + sizeof(struct bhdr) + 4095) & ~4095UL;
-    struct bhdr *h = (struct bhdr *)S6(NR_mmap, 0, total, 3, 0x22, -1, 0);
+    long mm = g_is32 ? bmap32(0, total, 0) : (long)S6(NR_mmap, 0, total, 3, 0x22, -1, 0);
+    struct bhdr *h = (struct bhdr *)mm;
     if ((u64)h >= (u64)-4095) return 0;
     h->size = total; h->used = 1; h->big = 1; h->id = id;
     return h + 1;
@@ -149,7 +167,7 @@ static long binder_open(long flags, const char *dev_name) {
     if (g_bpid != pid) {                        // a fresh process (or a fork child): nothing is inherited
         memset(g_bth, 0, sizeof g_bth); memset(g_bfds, 0, sizeof g_bfds);
         memset(g_bfd_socks, 0, sizeof g_bfd_socks);
-        g_bmap = 0; g_block = 0; g_bpid = pid;
+        g_bmap = 0; g_block = 0; g_bpid = pid; g_abi_logged = 0;
     }
     long s = bconnect(1, (flags & 02000000) != 0, -1, target_sock);
     if (s < 0) return s;
@@ -165,8 +183,9 @@ static long binder_open(long flags, const char *dev_name) {
 
 static long binder_mmap(u64 addr, u64 len, long flags) {
     // qemu-arm maps at an address of its choice (MAP_FIXED inside the guest's 4 GB): keep it
-    u64 m = (u64)S6(NR_mmap, addr, len, 3, 0x22 | (flags & 0x10), -1, 0);
-    if (m >= (u64)-4095) return (long)m;
+    long r = g_is32 ? bmap32(addr, len, flags) : (long)S6(NR_mmap, addr, len, 3, 0x22 | (flags & 0x10), -1, 0);
+    if (r < 0) return r;
+    u64 m = (u64)r;
     block();
     struct bhdr *h = (struct bhdr *)m; h->size = len - sizeof *h; h->used = 0; h->big = 0;
     g_bmap = m; g_bmap_size = len;
@@ -371,7 +390,9 @@ static long binder_ioctl(int fd, u32 cmd, u64 arg) {
         t->sock = (int)s;
     }
     switch (cmd) {
-    case BINDER_WRITE_READ: return bwrite_read(t, (struct bwr *)arg);
+    case BINDER_WRITE_READ:
+        if (g_is32 && !g_abi_logged) { g_abi_logged = 1; say("aemu64: 32-bit guest: binder uses the 64-bit UAPI\n"); }
+        return bwrite_read(t, (struct bwr *)arg);
     case BINDER_VERSION: *(int *)arg = 8; return 0;
     case BINDER_SET_MAX_THREADS: case BINDER_SET_CONTEXT_MGR: {
         struct { struct c_hdr h; u32 c, v; } m = { { OP_BCS, 0, 0, (u32)g_uid }, cmd == BINDER_SET_MAX_THREADS ? BC_AEMU_MAX_THREADS : BC_AEMU_CTX_MGR, arg ? *(u32 *)arg : 0 };
@@ -381,6 +402,10 @@ static long binder_ioctl(int fd, u32 cmd, u64 arg) {
         if (t->sock != fd) S1(NR_close, t->sock);
         t->sock = 0; t->bfd = -1; t->tid = -1;      // the slot stays taken: probing must not stop here
         return 0;
+    }
+    if (g_is32 && !g_abi_logged) {
+        g_abi_logged = 1;
+        say("aemu64: 32-bit guest: unsupported binder ioctl "); hex(cmd); say("\n");
     }
     return -EINVAL;
 }

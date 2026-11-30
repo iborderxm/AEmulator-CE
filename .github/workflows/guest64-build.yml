@@ -1,0 +1,48 @@
+name: Build guest64 kernels
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guest64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the NDK that build.sh expects
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
+          [ -n "$SM" ] || { echo "::error::no sdkmanager on the runner"; exit 1; }
+          yes | "$SM" --install "ndk;27.2.12479018" > /dev/null
+          NDK=$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)
+          [ -n "$NDK" ] || { echo "::error::NDK install failed"; exit 1; }
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+
+      - name: Compile every kernel into a scratch directory
+        run: |
+          set -euo pipefail
+          BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          OUT="$RUNNER_TEMP/guest64"
+          mkdir -p "$OUT"
+          for tag in $(ls native/guest64 | grep -E '^[0-9]+$' | sort -n); do
+            src="native/guest64/$tag"
+            [ -f "$src/run64.c" ] || continue
+            echo "=== $tag ==="
+            (
+              cd "$src"
+              "$BIN/clang" --target=aarch64-linux-android26 -O2 -static -nostdlib -ffreestanding \
+                -fno-builtin -fno-stack-protector -mno-outline-atomics -fno-pic -no-pie \
+                -Wall -Wno-unused-function -Wl,--image-base=0x2000000000 -Wl,--build-id=none \
+                -Wl,-z,norelro -o "$OUT/aemu64_$tag.so" start.S run64.c
+              "$BIN/clang" --target=aarch64-linux-android26 -O2 -Wall \
+                -o "$OUT/binderd64_$tag.so" binderd.c
+            )
+            "$BIN/llvm-readelf" -h "$OUT/aemu64_$tag.so" | grep -F 'Machine:' | grep -F 'AArch64'
+          done
+          ls -lh "$OUT"
