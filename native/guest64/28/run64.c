@@ -946,7 +946,6 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
             if (g_is32) { say("aemu64: [32-bit probe] ashmem mmap addr="); hex((u64)r); say(" size="); hex((u64)a[1]); say("\n"); }
             return r;
         }
-        if (g_is32 && (int)a[4] >= 0) { say("aemu64: [32-bit probe] mmap fd="); say(utoa((u64)a[4], (char[24]){0})); say(" addr="); hex((u64)a[0]); say(" size="); hex((u64)a[1]); say("\n"); }
         return S6(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
     case NR_mount: case NR_umount2: case NR_chroot: case NR_capset: case NR_setgroups: case NR_unshare: return 0;
     case NR_prctl: return 0;                    // only PR_CAPBSET_DROP gets here
