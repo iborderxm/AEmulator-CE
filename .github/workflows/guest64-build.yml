@@ -19,7 +19,7 @@ jobs:
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           SM=$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -1)
           [ -n "$SM" ] || { echo "::error::no sdkmanager on the runner"; exit 1; }
-          yes | "$SM" --install "ndk;27.2.12479018" > /dev/null
+          (yes || true) | "$SM" --install "ndk;27.2.12479018" > /dev/null
           NDK=$(ls -d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -1)
           [ -n "$NDK" ] || { echo "::error::NDK install failed"; exit 1; }
           echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
