@@ -105,7 +105,14 @@ printf '%s\n' "$version_output" | grep -F "qemu-arm version $QEMU_VERSION" >/dev
 [ -s "$OUT/qemu-arm.map" ] || fail "linker did not produce the required map"
 
 printf '== Identify every non-QEMU linker input ==\n'
-awk '$1 == "LOAD" { print $2 }' "$OUT/qemu-arm.map" | sort -u > "$OUT/link-inputs-all.txt"
+# The map embeds real input paths (always containing '/') plus ld bookkeeping
+# lines such as "LOAD linker script ..."; only the former are linker inputs.
+: > "$OUT/link-inputs-ignored.txt"
+awk -v ignored="$OUT/link-inputs-ignored.txt" '
+    $1 == "LOAD" {
+        if ($2 ~ /\//) print $2
+        else print $0 >> ignored
+    }' "$OUT/qemu-arm.map" | sort -u > "$OUT/link-inputs-all.txt"
 [ -s "$OUT/link-inputs-all.txt" ] || fail "link map contains no LOAD entries"
 : > "$OUT/link-inputs.txt"
 : > "$OUT/linked-packages.txt"
