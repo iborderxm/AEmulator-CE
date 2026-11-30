@@ -36,6 +36,7 @@ jobs:
       - name: "Bootstrap: generate dependencies.lock, build static qemu-arm, collect sources"
         run: |
           set -euo pipefail
+          chmod +x "${{ github.workspace }}/native/qemuarm/build-bootstrap.sh"
           sudo --preserve-env=GITHUB_SHA,GITHUB_RUN_ID,GITHUB_RUN_ATTEMPT \
             env OUT="${{ github.workspace }}/out/qemu-arm-bootstrap" \
                 BUILD_RUN_ID="${{ github.run_id }}" \
