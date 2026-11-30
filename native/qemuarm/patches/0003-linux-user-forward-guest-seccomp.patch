@@ -1,0 +1,51 @@
+From: AEmulator CE <noreply@aemulator.invalid>
+Subject: linux-user: forward guest seccomp setup to AEmulator
+
+QEMU 8.2.4 rejects PR_SET_SECCOMP with EINVAL before making a host syscall.
+That is normally needed to stop a target filter interfering with QEMU itself,
+but AEmulator CE already runs qemu-arm under its own seccomp front end.  Its
+handler deliberately accepts and drops the second, guest-owned filter because
+a 32-bit sock_fprog and AUDIT_ARCH_ARM policy cannot be installed directly on
+the aarch64 qemu-arm process.  This is the same policy used by the old N64
+guest shim; the engine's outer filter remains installed and active.
+
+Without this forwarding, 32-bit media services using libminijail abort right
+after their successful vndbinder initialization.  Forward PR_SET_SECCOMP to
+the host so the AEmulator handler can apply that policy.  PR_GET_SECCOMP and
+QEMU's other disabled prctl operations are unchanged.
+
+Source: AEmulator CE, 2026-11-30.
+This patch is part of AEmulator CE's reproducible qemu-arm build and is
+distributed under the GNU General Public License version 2, like the rest of
+QEMU.
+---
+ linux-user/syscall.c | 15 ++++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -6464,11 +6464,23 @@ static abi_long do_prctl(CPUArchState *env, abi_long option, abi_long arg2,
+     case PR_GET_ENDIAN:
+     case PR_SET_ENDIAN:
+     case PR_GET_FPEMU:
+     case PR_SET_FPEMU:
+     case PR_SET_MM:
++    case PR_SET_SECCOMP:
++        /*
++         * [AEmulator CE] A 32-bit guest filter cannot be installed directly
++         * on the aarch64 qemu-arm process: its sock_fprog ABI and audit
++         * architecture differ.  Forward the request to AEmulator's existing
++         * seccomp handler, which keeps the outer filter active and accepts
++         * the second filter without installing it, as the old N64 guest shim
++         * did.  Distributed under the GNU General Public License version 2.
++         */
++        return get_errno(prctl(PR_SET_SECCOMP, (unsigned long)arg2,
++                               (unsigned long)arg3, (unsigned long)arg4,
++                               (unsigned long)arg5));
++
+     case PR_GET_SECCOMP:
+-    case PR_SET_SECCOMP:
+     case PR_SET_SYSCALL_USER_DISPATCH:
+     case PR_GET_THP_DISABLE:
+     case PR_SET_THP_DISABLE:
+     case PR_GET_TSC:
