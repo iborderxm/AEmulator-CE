@@ -71,7 +71,7 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
 - arm64 固件的 32 位进程与 64 位进程共用 **64 位 binder 结构 ABI**：`TARGET_USES_64_BIT_BINDER` 为 true，`CONFIG_ANDROID_BINDER_IPC_32BIT` 只用于“64 位内核 + 纯 32 位用户空间”（`TARGET_ARCH=arm`），新内核该 Kconfig 已 `depends on !64BIT`。`BINDER_WRITE_READ` 仍是 `0xc0306201`，`binder_write_read` 48 字节、`binder_transaction_data` 64 字节、offsets 8 字节、`flat_binder_object` 24 字节。
 - 历史依据：旧 N64 的 `libqemu_arm.so` 只是翻译器（二进制无 binder 代码）；`native/guest64/<api>/bclient.c` 自初始提交 `e7d4754` 起没有 32 位布局分支。24B/40B/16B 的 32 位 UAPI 只属于已删除的 SENSES `libsensesbinderd.so`（Android 2.3、32 位内核）。
 - 一期只补低地址：`bclient.c` 的 `bmap32` 用于 `binder_mmap` 兜底与 `balloc` 大块分配；`BR_TRANSACTION_SEC_CTX` 的 `"u:r:su:s0"` 在低地址分配一次，失败则回落普通 `BR_TRANSACTION`。`g_is32` 首次 `BINDER_WRITE_READ` 在 guest 日志打印一次 ABI 探针；遇到 `0xc0186201` 会在 `default` 打印 `unsupported binder ioctl` 与命令号。
-- 改动覆盖 5 个 `bclient.c` 变体（`21`→`22/23/24/25`、`26`→`27/28`、`29`→`30`、`31`→`33/34/35`、`36`→`37`）。
+- 改动覆盖 5 个 `bclient.c` 变体（`21`→`22/23/24/25`、`26`→`27/28`、`29`→`30`、`31`→`33/34/35`、`36`→`37`），已由 `guest64-build.yml`（NDK 27.2，编译 16 个内核）验证通过（run 46375061454）。
 - 未验收：真机上的 32 位服务↔64 位客户端互调、FD/ashmem/大事务，以及 hwbinder/vndbinder。
 
 ### QEMU arm64 重建（32PLAN Phase 1A）
@@ -146,7 +146,7 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - 找同时含 32 位应用/跨分区同名应用的镜像，验证 `apps32` 去重与缓存匹配。
 - 为 `AppTrim`、`FirmwareExport` 的路径与过滤逻辑补单元测试。
 - 把仓库默认分支从 `no32` 改回 `main`（PAT 无 admin 权限，须 Web UI 操作）；仅当需要 dispatch qemu-arm 工作流时才临时切到 `no32`，用完即还原。
-- Phase 1B 设备验收：真机确认 32 位进程日志中的 ABI 探针为 64 位 UAPI，并跑通 32 位服务↔64 位客户端、FD/ashmem/大事务、binder/hwbinder/vndbinder；代码改动已完成，尚未编译验证与推送。
+- Phase 1B 设备验收：真机确认 32 位进程日志中的 ABI 探针为 64 位 UAPI，并跑通 32 位服务↔64 位客户端、FD/ashmem/大事务、binder/hwbinder/vndbinder；代码已推送 no32 并通过 `guest64-build.yml` 编译检查（run 46375061454）。
 - 提交 `AGENTS.md`、本文件与 32PLAN 的未提交文档变更（Phase 0/1A 的代码与工作流已提交）。
 
 ## 8. 与代理记忆的关系
