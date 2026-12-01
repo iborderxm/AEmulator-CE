@@ -174,7 +174,7 @@ static const char *xl(const char *p, char *buf, int *err) {
     if (g_sdlen) {
         // the guest's card: plain directories for it, the shared folder of the phone underneath
         static const char *const sd[] = { "/storage/emulated/0", "/storage/emulated/legacy", "/storage/self/primary", "/sdcard",
-                                          "/mnt/sdcard", "/mnt/user/0/primary", "/mnt/shell/emulated/0", "/storage/sdcard0", 0 };
+                                          "/mnt/sdcard", "/mnt/user/0/primary", "/mnt/shell/emulated/0", "/storage/sdcard", "/storage/sdcard0", 0 };
         for (int i = 0; sd[i]; i++) {
             u64 l = slen(sd[i]);
             if (!pre(n, sd[i]) || (n[l] != '/' && n[l])) continue;
@@ -773,7 +773,8 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
             if (seq(P(1), "/sys/fs/selinux/enforce")) return 0;
         }
         NEEDX(1);
-        if ((a[2] & (3 | 0100 | 01000)) && in_system(a[0], h1, PB(2))) return -EROFS;
+        // X_OK checks executability, not a mutation of the read-only system partition.
+        if ((a[2] & (2 | 0100 | 01000)) && in_system(a[0], h1, PB(2))) return -EROFS;
         return S4(nr, a[0], h1, a[2], a[3]);
     }
     case NR_mkdirat: case NR_unlinkat: case NR_fchmodat: case NR_utimensat: case NR_mknodat:
@@ -912,6 +913,7 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
     case NR_close: {
         if (is_nl_fd((int)a[0])) nl_close((int)a[0]);
         if (is_binder_fd((int)a[0])) binder_closed((int)a[0]);
+        if (!binder_release_fd((int)a[0])) return 0;
         return S1(nr, a[0]);
     }
     case NR_execve:

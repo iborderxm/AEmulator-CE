@@ -377,6 +377,12 @@ Phase 1A/1B 的测试 harness 直接向独立 runner 传入候选 `AEMU64_QEMU`�
 
 2026-11-30 mediacodec 补记：32 位 `android.hardware.media.omx@1.0-service` 在 vndbinder 打开后 abort 的直接原因是 QEMU 8.2.4 将 libminijail 的 `PR_SET_SECCOMP` 返回为 `EINVAL`，调用根本未到引擎。提交 `bbe2c4c` 的补丁仅把该请求转发给现有 seccomp 前端，由引擎在不移除外层过滤的前提下处理 guest 第二层过滤。ARM64 CI run `46414429590` 通过，产物 SHA-256 `fefa7c8e…`；干净启动中 mediacodec 常驻、无 seccomp failure/SIGABRT，AudioFlinger/AudioPolicy 查询及 AudioFlinger dump 通过。该结果不代替 Phase 4 的实际解码验收。
 
+2026-11-30 64 位 binder 调用验证（AOSP9/API 28）：64 位客户端对 `media.audio_flinger`、`media.audio_policy`、`media.drm` 的 dump 成功；32 位 audioserver 与 64 位音频 HAL PID 稳定，HAL FD 前后一致，输出含 AudioOut_D/Hal stream。原生 64 位 servicemanager、hwservicemanager、SurfaceFlinger、audio-hal-2-0 的 maps 均无 QEMU，32 位媒体服务均有 QEMU 映射；service list 返回 129 个服务。**本轮不通过**：`media.player`、`media.resource_manager`、`drm.drmManager`、`media.camera` dump 均超时；system_server 因 `MemoryIntArray.nativeClose: Bad file descriptor` 退出后，`audio/display/input/mount` 不可用，重启复测仍未进入可用状态。尚未做引擎 A/B 或归因，不能把该 FD 错误直接算作某次修复的回归。
+
+2026-11-30 `media.player`/`drm.drmManager` 超时复核：健康新启动中两者均立即 `RC=0`；按 AudioFlinger→AudioPolicy→MediaPlayer→DrmManager 原顺序、以及 audio/display/input/mount dump 后仍通过。每个目标连续 12 次 dump 均无超时，mediaserver PID/FD/线程稳定为 `25465/12/6`，drmserver 为 `25445/5/3`。因此旧超时是状态相关，不能归为两个服务必现的 dump 阻塞，也没有 FD/线程累积证据；但缺少旧失败时刻的 pipe 持有者和目标事务，直接等待点仍未定论，不能据此撤销上一轮失败记录或宣称完整验收通过。
+
+2026-11-30 Phase 3 续验：独立通过项为 service list 130 项、AudioFlinger/AudioPolicy/MediaDrm、原生 64 位 SurfaceFlinger dump 103 行，以及 audioserver→音频 HAL 的 PID/FD 稳定（前后 SHA-256 `23d26a71…` 相同）。但首次续验的 system_server 在 21:09:15 以状态 1 退出，故该启动中的媒体 dump 超时和框架服务 not found 不计为有效 binder 结果。第二次改为 `sys.boot_completed=1` 后再稳定 10 秒的门控，system_server 又在 21:12:49 被 SIGKILL，150 秒未完成启动，矩阵按设计拒绝执行。**完整验收仍为阻塞/不通过**，MediaPlayer/ResourceManager/DrmManager/Camera 与框架服务尚待一次完成启动后的复测；未修改代码或归因。
+
 ### Phase 2：恢复启动接线与安全回退
 
 #### `GuestRunner.kt`

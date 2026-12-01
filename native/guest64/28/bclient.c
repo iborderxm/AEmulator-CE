@@ -46,8 +46,8 @@ static struct bth { int tid, bfd, sock; char *scratch; } g_bth[NTH];
 #define SCRATCH (INLINE_MAX + 8192)
 
 // buffers of delivered transactions live in the area the guest mapped from the binder descriptor
-// Received descriptors are copied after the payload and closed when the guest frees the buffer,
-// matching the kernel driver's BINDER_TYPE_FD/BINDER_TYPE_FDA buffer-release semantics.
+// A received descriptor belongs both to the guest and to its transaction buffer. Track which side closes it first:
+// BC_FREE_BUFFER must not close an integer that the guest already released and the kernel may have reused elsewhere.
 struct bhdr { u64 size, id, fd_offset, nfds; u32 used, big; u64 pad; };
 static u64 g_bmap, g_bmap_size;
 static volatile int g_block;
@@ -55,6 +55,51 @@ static int g_abi_logged;                        // the guest's binder ABI was re
 
 static void block(void) { while (__atomic_exchange_n(&g_block, 1, __ATOMIC_ACQUIRE)) S0(NR_sched_yield); }
 static void bunlock(void) { __atomic_store_n(&g_block, 0, __ATOMIC_RELEASE); }
+
+#define NFO 4096
+static struct bfo { int guest, state; struct bhdr *h; } g_bfo[NFO];  // state: 1 open, 0 guest closed, -1 buffer closed
+
+static int ownfd_put(int guest, struct bhdr *h) {
+    u32 i = (u32)guest & (NFO - 1);
+    block();
+    for (u32 n = 0; n < NFO; n++, i = (i + 1) & (NFO - 1)) {
+        int v = g_bfo[i].guest;
+        if (v && v != guest + 1) continue;
+        g_bfo[i].guest = guest + 1; g_bfo[i].state = 1; g_bfo[i].h = h;
+        bunlock();
+        return 0;
+    }
+    bunlock();
+    return -ENOMEM;
+}
+
+// Return nonzero when the caller still has to close the descriptor. h == 0 is the guest's close; otherwise it is
+// BC_FREE_BUFFER for exactly h. A buffer-first close is remembered so the guest's later close becomes a no-op.
+static int ownfd_close(int guest, struct bhdr *h) {
+    u32 i = (u32)guest & (NFO - 1);
+    int close = !h;
+    block();
+    for (u32 n = 0; n < NFO; n++, i = (i + 1) & (NFO - 1)) {
+        int v = g_bfo[i].guest;
+        if (!v) break;
+        if (v != guest + 1 || (h && g_bfo[i].h != h)) continue;
+        if (h) {
+            if (g_bfo[i].state == 1) { g_bfo[i].state = -1; close = 1; }
+        } else if (g_bfo[i].state == -1) {
+            // The buffer already closed it. If the integer is still unused, do not close it again; if it has been
+            // reused since then, this close belongs to the new descriptor and must proceed normally.
+            close = S3(NR_fcntl, guest, 1 /* F_GETFD */, 0) >= 0;
+            g_bfo[i].state = 0;
+        } else {
+            g_bfo[i].state = 0; close = 1;
+        }
+        break;
+    }
+    bunlock();
+    return close;
+}
+
+static int binder_release_fd(int fd) { return ownfd_close(fd, 0); }
 
 // A 32-bit guest can hold only pointers below 4 GB, so every buffer it will read has to live there.
 // The hint is advisory (no MAP_FIXED): when the guest already uses that place the kernel moves the
@@ -108,7 +153,7 @@ static u64 bfree(u64 ptr) {
     struct bhdr *h = (struct bhdr *)ptr - 1;
     u64 id = h->id;
     int *fds = (int *)(ptr + h->fd_offset);
-    for (u64 i = 0; i < h->nfds; i++) S1(NR_close, fds[i]);
+    for (u64 i = 0; i < h->nfds; i++) if (ownfd_close(fds[i], h)) S1(NR_close, fds[i]);
     if (h->big) S2(NR_munmap, h, h->size);
     else { block(); h->used = 0; bunlock(); }
     return id;
@@ -320,7 +365,20 @@ static long bread(struct bth *t, struct bwr *w) {
             while (got < total) { long k = S4(NR_pread64, fds[0], buf + got, total - got, got); if (k <= 0) break; got += (u64)k; }
             S1(NR_close, fds[0]); fds++; nfds--;
         } else memcpy(buf, t->scratch + h.br_size, total);
-        if (nfds) memcpy(buf + fd_offset, fds, (u64)nfds * sizeof(int));
+        if (nfds) {
+            int *guestfds = (int *)(buf + fd_offset), made = 0;
+            struct bhdr *bh = (struct bhdr *)buf - 1;
+            for (; made < nfds; made++) {
+                if (ownfd_put(fds[made], bh) < 0) break;
+                guestfds[made] = fds[made];
+            }
+            if (made < nfds) {
+                for (int i = 0; i < made; i++) ownfd_close(fds[i], bh);
+                for (int i = 0; i < nfds; i++) S1(NR_close, fds[i]);
+                bh->nfds = 0; bfree((u64)buf);
+                return -ENOMEM;
+            }
+        }
         u64 *offs = (u64 *)(buf + dsz), no = h.offsets_size / 8; int k = 0;
         char *sg = (char *)(offs + no), *sgend = buf + total;
         for (u64 i = 0; i < no; i++) {

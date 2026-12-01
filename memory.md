@@ -150,6 +150,12 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 
 - **2026-11-30**：修复 mediacodec 在 vndbinder 打开后的 SIGABRT。`LIBC_FATAL_STDERR_=1` 捕获到 `libminijail: prctl(seccomp_filter) failed: EINVAL`；临时 `run64` 探针无输出，证明 QEMU 8.2.4 在引擎之前拒绝了 `PR_SET_SECCOMP`。新增 `0003-linux-user-forward-guest-seccomp.patch`，仅将该请求转发给现有引擎，由其保留外层 seccomp 并接受/丢弃无法直接安装的 32 位 guest 第二层过滤，延续旧 N64 策略。补丁提交 `bbe2c4c`，ARM64 CI run `46414429590` 成功，`libqemu_arm.so` SHA-256 `fefa7c8e…`。移除探针与 verbose 后真机干净启动：mediacodec PID 持续不变，无 seccomp failure/SIGABRT；AudioFlinger/AudioPolicy 查询正常，AudioFlinger dump `RC=0` 且无超时。仅验收原始 abort 与常驻，不代表实际解码或完整 vndbinder 事务测试。
 
+- **2026-11-30**：64 位 binder 调用矩阵实测未通过（AOSP9/API 28）。通过项：原生 64 位 servicemanager/hwservicemanager/SurfaceFlinger/audio-hal-2-0 均无 QEMU 映射，32 位媒体服务均有 QEMU 映射；service list 返回 129 个服务；AudioFlinger/AudioPolicy/MediaDrm dump 成功；audioserver→64 位音频 HAL 保持稳定，HAL FD 前后哈希一致。失败项：MediaPlayer/ResourceManager/DrmManager/Camera dump 均 10 秒超时；system_server 出现 `MemoryIntArray.nativeClose: Bad file descriptor` 并退出，导致 audio/display/input/mount 不可用，重启后 90 秒仍无法进入 AudioService。未做引擎 A/B，不归因于特定修复；Phase 4 双向调用与系统服务验收不能标为通过。
+
+- **2026-11-30**：复核 MediaPlayer/DrmManager dump 超时。健康新启动中两者都立即成功；原始音频 dump 顺序和 audio/display/input/mount dump 后仍成功。各连续 12 次无超时，mediaserver 的 PID/FD/线程稳定为 `25465/12/6`，drmserver 为 `25445/5/3`。结论仅是旧超时具有状态依赖性，不是两个服务必现的 dump 缺陷，也无固定次数 FD/线程泄漏；旧失败时缺 pipe 持有者与目标事务，binder 未交付、服务内阻塞、EOF/FD 收尾仍无法区分，不能宣称根因已定位或完整 binder 验收通过。
+
+- **2026-11-30**：Phase 3 续验仍阻塞。独立通过：service list 130 项、AudioFlinger/AudioPolicy/MediaDrm、原生 64 位 SurfaceFlinger dump 103 行、音频 HAL PID/FD 前后稳定。第一次续验的 system_server 在 boot completed 前以状态 1 退出，媒体超时与框架 not found 均属无效启动中的结果；第二次用 `sys.boot_completed=1` 加 10 秒稳定门控，system_server 又被 SIGKILL，150 秒未 ready，测试矩阵拒绝执行。MediaPlayer/ResourceManager/DrmManager/Camera 和框架服务仍待健康完整启动复测，未改代码或归因。
+
 ## 7. 待办
 
 - 在可用的 GMS 镜像上验证依赖提示（按库名）与 Google 组交互。
