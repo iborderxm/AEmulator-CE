@@ -90,7 +90,7 @@ class TreeFixer(
 
     /**
      * Apps whose native code is 32-bit only cannot run here: the guest is told it has arm64 alone (ro.product.cpu
-     * .abilist, abilist32 empty) and there is no 32-bit engine to start their processes, so such an app is installed
+     * .abilist, abilist32 empty) and no 32-bit zygote is started, so such an app is installed
      * with no usable ABI and dies in its first native call - a launcher entry that only crashes. They are deleted, so
      * the space their libraries take is not spent on code that can never be loaded; an app that also ships arm64
      * libraries stays, and so does a pure-Java one (it runs in the 64-bit zygote like any other).
@@ -705,6 +705,15 @@ class TreeFixer(
             if (un.isEmpty()) f.delete()
             else f.writeText("<permissions>" + un.joinToString("") { "<unavailable-feature name=\"android.hardware.$it\" />" } + "</permissions>")
         }
+        // 8.x starts AppWidgetService only when the core feature list declares android.software.app_widgets. A GSI
+        // that ships no handheld_core_hardware.xml loses it: the service is never published, and every app that asks
+        // for AppWidgetManager (the launcher first) dies on a null manager at each start, in a crash loop.
+        File(root, "system/etc/permissions").listFiles()?.let { dir ->
+            if (dir.none { contains(it, "android.software.app_widgets") }) File(root, "system/etc/permissions/aemu-core-features.xml").let { f ->
+                val text = "<permissions><feature name=\"android.software.app_widgets\" /></permissions>"
+                if (!f.isFile || f.readText() != text) runCatching { f.writeText(text); f.setReadable(true, false) }
+            }
+        }
         // Qualcomm location core loads its modem (QMI) back end by name and crashes inside it without a modem;
         // with the back end gone it keeps its built-in do-nothing one
         for (rel in listOf("system/lib64/libloc_api_v02.so", "system/vendor/lib64/libloc_api_v02.so", "system/lib/libloc_api_v02.so", "system/vendor/lib/libloc_api_v02.so")) {
@@ -760,28 +769,32 @@ class TreeFixer(
      * against, so vndk-sp-<ro.vndk.version> is preferred over the unversioned /system/lib64 ones.
      */
     private fun vendorHidlTransport() = runCatching {
-        val hw = File(root, "vendor/lib64/hw")
-        if (!hw.list().orEmpty().any { it.startsWith("android.hardware.graphics.mapper@") && it.endsWith("-impl.so") }) return@runCatching
-        val lib64 = File(root, "system/lib64")
-        // 10+ images carry a VNDK namespace of their own (kernel.ownVndkDir): copies in vendor/lib64 would shadow
-        // it and their HALs die in the linker, so libc++ and the HIDL runtime are only filled in for a vendor
-        // without one (the 8.1 side of the 9-era engine).
-        val vndk = if (kernel.ownVndkDir == null) vndkSpDir(lib64) else null
-        val hidl = listOf("libhidltransport.so", "libhwbinder.so")
-        val names = hidl + if (vndk != null) listOf("libc++.so", "libhidlbase.so", "libutils.so", "libbase.so",
-            "libcutils.so", "libbacktrace.so", "libunwind.so", "liblzma.so") else emptyList()
-        for (name in names) {
-            val vendor = File(root, "vendor/lib64/$name")
-            val system = File(lib64, name)
-            val vndkCopy = vndk?.let { File(it, name) }?.takeIf { it.isFile }
-            // an older run of this fix copied the system's build in here: replace it with the VNDK's own ABI
-            val stale = vndkCopy != null && system.isFile && sameContent(vendor, system)
-            if (vendor.exists() && !stale) continue
-            val src = (if (stale) vndkCopy else vndkCopy ?: system.takeIf { it.isFile }) ?: continue
-            vendor.parentFile?.mkdirs()
-            src.inputStream().use { i -> vendor.outputStream().use { o -> i.copyTo(o) } }
-            vendor.setReadable(true, false)
-            log("vendor/lib64/$name: ${src.parentFile?.name ?: "system"}'s copy (the mapper HAL is loaded in the vendor namespace)")
+        for (arch in listOf("lib64", "lib")) {
+            val hw = File(root, "vendor/$arch/hw")
+            if (!hw.list().orEmpty().any { it.startsWith("android.hardware.graphics.mapper@") && it.endsWith("-impl.so") }) continue
+            val lib = File(root, "system/$arch")
+            // 10+ images carry a VNDK namespace of their own (kernel.ownVndkDir): copies in vendor/<arch> would shadow
+            // it and their HALs die in the linker, so libc++ and the HIDL runtime are only filled in for a vendor
+            // without one (the 8.1 side of the 9-era engine). The transport libraries are not in the VNDK at all, and
+            // every arch of the vendor side needs its own: 10's 32-bit cameraserver loads the 32-bit mapper impl in the
+            // vendor namespace and aborts with "gralloc-mapper is missing" when libhidltransport.so is not there.
+            val vndk = if (kernel.ownVndkDir == null) vndkSpDir(lib) else null
+            val names = listOf("libhidltransport.so", "libhwbinder.so") +
+                if (vndk != null) listOf("libc++.so", "libhidlbase.so", "libutils.so", "libbase.so",
+                    "libcutils.so", "libbacktrace.so", "libunwind.so", "liblzma.so") else emptyList()
+            for (name in names) {
+                val vendor = File(root, "vendor/$arch/$name")
+                val system = File(lib, name)
+                val vndkCopy = vndk?.let { File(it, name) }?.takeIf { it.isFile }
+                // an older run of this fix copied the system's build in here: replace it with the VNDK's own ABI
+                val stale = vndkCopy != null && system.isFile && sameContent(vendor, system)
+                if (vendor.exists() && !stale) continue
+                val src = (if (stale) vndkCopy else vndkCopy ?: system.takeIf { it.isFile }) ?: continue
+                vendor.parentFile?.mkdirs()
+                src.inputStream().use { i -> vendor.outputStream().use { o -> i.copyTo(o) } }
+                vendor.setReadable(true, false)
+                log("vendor/$arch/$name: ${src.parentFile?.name ?: "system"}'s copy (the mapper HAL is loaded in the vendor namespace)")
+            }
         }
     }.onFailure { log("vendor hidl transport: $it") }
 
@@ -1320,6 +1333,13 @@ class TreeFixer(
             "usb/type" to "USB", "usb/online" to "0",
         )
         for ((rel, v) in bat) File(base, rel).let { if (!it.isFile) { it.parentFile?.mkdirs(); it.writeText(v + "\n") } }
+        // LineageOS 22's AIDL health HAL (vendor.lineage.health-service.default) waits for a writable
+        // charging-control node before it registers vendor.lineage.health.IChargingControl/default.
+        // Without the node LineageSystemServer blocks on that service in the system_server main thread,
+        // the watchdog kills the system server after 185 s and the image never finishes booting.
+        if (File(root, "vendor/bin/hw/vendor.lineage.health-service.default").isFile) {
+            File(base, "battery/charging_enabled").let { if (!it.isFile) { it.parentFile?.mkdirs(); it.writeText("1\n") } }
+        }
         // The battery dialog writes through dumpsys/healthd, and a level the guest set before it was shut down
         // (0%: the system powered itself off) survives the shutdown in these files. Booted that way the guest
         // powers off again on its own — the machine is locked until its data is wiped. A dead or empty battery

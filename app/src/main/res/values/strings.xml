@@ -233,9 +233,9 @@
     <string name="trim_system_vendor_lib">32-bit vendor libraries</string>
     <string name="trim_system_vendor_hal32">32-bit vendor services</string>
     <string name="trim_system_empty">Nothing to crop here.</string>
-    <string name="trim_risk_safe">Safe: the engine never uses it</string>
+    <string name="trim_risk_safe">Safe: not used while the system runs</string>
     <string name="trim_risk_caution">Caution: check the system boots afterwards</string>
-    <string name="trim_risk_experimental">Experimental: init already fails to start these</string>
+    <string name="trim_risk_experimental">Experimental: may disable 32-bit services</string>
     <string name="trim_note_first_boot">The first boot will be slower while apps are recompiled.</string>
     <string name="trim_used_by">%1$d apps depend on it</string>
     <string name="trim_shared_uid">Shares its UID with %1$d apps</string>

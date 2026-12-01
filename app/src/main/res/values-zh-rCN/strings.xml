@@ -229,9 +229,9 @@
     <string name="trim_system_vendor_lib">32 位厂商库</string>
     <string name="trim_system_vendor_hal32">32 位厂商服务</string>
     <string name="trim_system_empty">没有可裁剪的系统数据。</string>
-    <string name="trim_risk_safe">安全：引擎不会使用</string>
+    <string name="trim_risk_safe">安全：运行时不使用这些数据</string>
     <string name="trim_risk_caution">谨慎：请确认裁剪后系统仍能启动</string>
-    <string name="trim_risk_experimental">实验性：init 原本也无法启动这些服务</string>
+    <string name="trim_risk_experimental">实验性：可能导致 32 位服务不可用</string>
     <string name="trim_note_first_boot">首次启动会因应用重新编译而变慢。</string>
     <string name="trim_used_by">被 %1$d 个应用依赖</string>
     <string name="trim_shared_uid">与 %1$d 个应用共享 UID</string>

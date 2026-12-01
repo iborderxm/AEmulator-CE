@@ -17,7 +17,10 @@ data class SystemItem(
     val note: String? = null,
 )
 
-/** Data that the 64-bit-only engine never reads: 32-bit system apps, libraries, framework code and caches. */
+/**
+ * Data the running system does not use. 32-bit system services now run through qemu-arm, so a 32-bit library or
+ * binary there may be a real dependency; only 32-bit apps, their caches and the secondary zygote stay out of scope.
+ */
 object SystemTrim {
     const val NOTE_FIRST_BOOT = "first_boot"
 
@@ -80,6 +83,8 @@ object SystemTrim {
         }
 
         // 32-bit system libraries, and the *32 executables that would need them. Engine files (egl) stay.
+        // A 32-bit audioserver/mediaserver and its dependencies (linker, libc, libbinder, codecs) live here and are
+        // started through qemu-arm, so removing them can break boot or media services, not only 32-bit apps.
         val sysLib = File(root, "system/lib")
         val sysBin = File(root, "system/bin")
         val sysFiles = (elf32Files(sysLib) { it.name == "egl" || it.name.startsWith("aemu") } +
@@ -87,20 +92,20 @@ object SystemTrim {
             .distinctBy { canonical(it) }
         if (sysFiles.isNotEmpty()) {
             val bytes = sizeOf(sysFiles)
-            if (bytes > 0) out += SystemItem("system_lib", Risk.CAUTION, bytes,
+            if (bytes > 0) out += SystemItem("system_lib", Risk.EXPERIMENTAL, bytes,
                 listOf(TrimTarget("system/lib 32-bit", sysFiles, bytes)))
         }
 
-        // 32-bit vendor libraries: their services have no 32-bit process to run in
+        // 32-bit vendor libraries: their services can run through qemu-arm and load these in /vendor/lib
         val vendorFiles = (elf32Files(File(root, "vendor/lib")) + elf32Files(File(root, "system/vendor/lib")))
             .distinctBy { canonical(it) }
         if (vendorFiles.isNotEmpty()) {
             val bytes = sizeOf(vendorFiles)
-            if (bytes > 0) out += SystemItem("vendor_lib", Risk.CAUTION, bytes,
+            if (bytes > 0) out += SystemItem("vendor_lib", Risk.EXPERIMENTAL, bytes,
                 listOf(TrimTarget("vendor/lib 32-bit", vendorFiles, bytes)))
         }
 
-        // EXPERIMENTAL: 32-bit vendor service binaries; init cannot exec them in a 64-bit-only guest
+        // EXPERIMENTAL: 32-bit vendor service binaries; removing one disables the HAL or vendor service it runs
         val vendorBin = (elf32Files(File(root, "vendor/bin")) + elf32Files(File(root, "system/vendor/bin")))
             .distinctBy { canonical(it) }
         if (vendorBin.isNotEmpty()) {

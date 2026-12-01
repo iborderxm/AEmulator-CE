@@ -62,7 +62,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Crop an imported firmware: remove data the 64-bit engine never reads and uninstall preinstalled apps.
+ * Crop an imported firmware: remove data the running system does not use and uninstall preinstalled apps.
  * Deletion is permanent, so critical packages are not listed at all and the final confirmation lists the packages.
  */
 @Composable

@@ -643,6 +643,19 @@ static long do_exec(const char *path, char *const argv[], char *const envp[]) {
     if (!host) return err;
     long r = S4(NR_faccessat, AT_FDCWD, host, 1 /*X_OK*/, 0);
     if (r < 0) return r;
+    // A 32-bit program runs only through the translator. Decide before this process is replaced: without one the
+    // caller must get ENOEXEC, not a runner that exits and takes the calling process with it.
+    {
+        long f = S4(NR_openat, AT_FDCWD, host, 0x80000, 0);
+        if (f >= 0) {
+            u8 hd[20]; long n = S3(NR_read, f, hd, sizeof hd);
+            S1(NR_close, f);
+            if (n >= 20 && hd[0] == 0x7f && hd[1] == 'E' && hd[2] == 'L' && hd[3] == 'F' && hd[4] == 1) {
+                if (hd[18] == 40 && hd[19] == 0 && g_qemu[0]) { /* ARM32 with a translator: the runner takes it */ }
+                else { say("aemu64: 32-bit exec without a usable translator: "); say(path); say("\n"); return -ENOEXEC; }
+            }
+        }
+    }
     u64 na = 0, ne = 0;
     if (argv) while (argv[na]) na++;
     if (envp) while (envp[ne]) ne++;
@@ -1135,6 +1148,7 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
     case NR_close: {
         if (is_nl_fd((int)a[0])) nl_close((int)a[0]);
         if (is_binder_fd((int)a[0])) binder_closed((int)a[0]);
+        if (!binder_release_fd((int)a[0])) return 0;
         if (a[0] < sizeof g_ashfd) g_ashfd[a[0]] = 0;
         return S1(nr, a[0]);
     }
