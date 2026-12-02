@@ -328,9 +328,13 @@ enum class Kernel64(
         // (a vendor's firmware of 10 has the VNDK of its own release only: as on 9)
         propDefaults = mapOf("ro.vndk.version" to "29"), ownVendorUnderGsi = true, manifestFragmentsConflictAside = true,
         // (biometrics do not work in the guest: the Pixel's face service crashes (139) without its hardware, and a
-        // fingerprint HAL is not there to run at all — neither is declared to a framework that would wait for them)
-        manifestFragmentsParked = listOf("android.hardware.thermal", "android.hardware.biometrics.face",
-            "android.hardware.biometrics.fingerprint"),
+        // fingerprint HAL is not there to run at all. The IR emitter, the eSE and the NFC controller are absent for
+        // the same reason: a fragment that declares one of their HALs makes a client wait for a service that never
+        // registers, so those declarations are set aside with the file)
+        manifestFragmentsParked = listOf("android.hardware.thermal", "android.hardware.face",
+            "android.hardware.fingerprint", "android.hardware.biometrics.face",
+            "android.hardware.biometrics.fingerprint", "android.hardware.ir", "android.hardware.secure_element",
+            "android.hardware.nfc"),
         // (a GSI of 10 has no health service, and system_server's BatteryService waits for one: the goldfish one of 11,
         // n64-29-gsi, with its HIDL libraries of its own)
         ownLibDirs = mapOf("vendor#bin#hw#android.hardware.health@2.0-service.goldfish" to "vendor/lib64/aemu-health"),
