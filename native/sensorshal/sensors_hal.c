@@ -1,5 +1,5 @@
 /*
- * sensors.default.so — sensors HAL of AEmulator for Android 2.3–7.x: an accelerometer fed by the phone.
+ * sensors.default.so — sensors HAL of AEmulator: an accelerometer fed by the phone, plus one-shot trigger sensors.
  *
  * The host writes fixed 16-byte records into the FIFO /dev/aemu_sensors: int32 type, float x, y, z (the phone's own
  * accelerometer, m/s²). poll() turns them into sensors_event_t while the guest has the sensor activated.
@@ -7,7 +7,8 @@
  * On 32-bit ARM the layouts used here are identical from 2.3 to 7.1: sensor_t is 68 bytes (the 4.4/5.0 fields
  * fifo*, stringType, requiredPermission, maxDelay, flags took the place of the old reserved words) and
  * sensors_event_t is 104 bytes. The device API version is chosen from ro.build.version.sdk: 0.1 up to 4.3,
- * 1.1 on 4.4, 1.3 from 5.0 (SensorService of 7.x refuses 1.0 devices).
+ * 1.1 on 4.4, 1.3 from 5.0 (SensorService of 7.x refuses 1.0 devices). The arm64 build serves Android 8–17,
+ * where A10's MultiHal dlopens this file as /vendor/lib64/hw/sensors.default.so and looks for "HMI".
  */
 #include <stdint.h>
 
@@ -84,24 +85,67 @@ struct poll_device {
     int fd;
     int active;
     int flush_pending;
+    int flush_handle;
+    uint32_t trigger_mask;
     int mi_layout;
 };
 
 #define HARDWARE_MODULE_TAG 0x484d4f44
 #define HARDWARE_DEVICE_TAG 0x48574454
 #define SENSOR_TYPE_ACCELEROMETER 1
+#define SENSOR_TYPE_SIGNIFICANT_MOTION 17
+#define SENSOR_TYPE_PICK_UP_GESTURE 25
+#define SENSOR_TYPE_WRIST_TILT_GESTURE 26
+#define SENSOR_TYPE_STATIONARY_DETECT 29
+#define SENSOR_TYPE_MOTION_DETECT 30
 #define SENSOR_TYPE_META_DATA 0
 #define META_DATA_FLUSH_COMPLETE 1
 #define HANDLE_ACCEL 1
+/* One-shot trigger sensors. Android 10's SystemUI passes the result of getDefaultSensor() straight to
+ * requestTriggerSensor(), which throws "sensor cannot be null" where the HAL reports none (the Pixel's face
+ * unlock/dead-zone path). These exist for that reason; they report one event when activated. */
+#define HANDLE_MOTION 2
+#define HANDLE_MOTION_LAST 6
+#define SENSOR_FLAG_WAKE_UP (1u << 0)
+#define SENSOR_FLAG_ONE_SHOT_MODE (2u << 1)
 #define GRAVITY 9.80665f
 
 static const struct sensor_t sensors[] = { {
     .name = "AEmulator 3-axis Accelerometer", .vendor = "AEmulator", .version = 1, .handle = HANDLE_ACCEL,
     .type = SENSOR_TYPE_ACCELEROMETER, .maxRange = 4.0f * GRAVITY, .resolution = 1.0f / 4096.0f, .power = 0.2f,
     .minDelay = 10000, .stringType = "android.sensor.accelerometer", .maxDelay = 1000000, .flags = 0,
+}, {
+    .name = "AEmulator Significant Motion", .vendor = "AEmulator", .version = 1, .handle = HANDLE_MOTION,
+    .type = SENSOR_TYPE_SIGNIFICANT_MOTION, .maxRange = 1.0f, .resolution = 0.0f, .power = 0.01f,
+    .minDelay = -1, .stringType = "android.sensor.significant_motion", .maxDelay = 0,
+    .flags = SENSOR_FLAG_WAKE_UP | SENSOR_FLAG_ONE_SHOT_MODE,
+}, {
+    .name = "AEmulator Pick-up Gesture", .vendor = "AEmulator", .version = 1, .handle = 3,
+    .type = SENSOR_TYPE_PICK_UP_GESTURE, .maxRange = 1.0f, .resolution = 0.0f, .power = 0.01f,
+    .minDelay = -1, .stringType = "android.sensor.pick_up_gesture", .maxDelay = 0,
+    .flags = SENSOR_FLAG_WAKE_UP | SENSOR_FLAG_ONE_SHOT_MODE,
+}, {
+    .name = "AEmulator Wrist Tilt", .vendor = "AEmulator", .version = 1, .handle = 4,
+    .type = SENSOR_TYPE_WRIST_TILT_GESTURE, .maxRange = 1.0f, .resolution = 0.0f, .power = 0.01f,
+    .minDelay = -1, .stringType = "android.sensor.wrist_tilt_gesture", .maxDelay = 0,
+    .flags = SENSOR_FLAG_WAKE_UP | SENSOR_FLAG_ONE_SHOT_MODE,
+}, {
+    .name = "AEmulator Stationary Detect", .vendor = "AEmulator", .version = 1, .handle = 5,
+    .type = SENSOR_TYPE_STATIONARY_DETECT, .maxRange = 1.0f, .resolution = 0.0f, .power = 0.01f,
+    .minDelay = -1, .stringType = "android.sensor.stationary_detect", .maxDelay = 0,
+    .flags = SENSOR_FLAG_WAKE_UP | SENSOR_FLAG_ONE_SHOT_MODE,
+}, {
+    .name = "AEmulator Motion Detect", .vendor = "AEmulator", .version = 1, .handle = 6,
+    .type = SENSOR_TYPE_MOTION_DETECT, .maxRange = 1.0f, .resolution = 0.0f, .power = 0.01f,
+    .minDelay = -1, .stringType = "android.sensor.motion_detect", .maxDelay = 0,
+    .flags = SENSOR_FLAG_WAKE_UP | SENSOR_FLAG_ONE_SHOT_MODE,
 } };
 
-static int get_list(struct sensors_module *m, const struct sensor_t **list) { (void)m; *list = sensors; return 1; }
+static int get_list(struct sensors_module *m, const struct sensor_t **list) {
+    (void)m;
+    *list = sensors;
+    return (int)(sizeof(sensors) / sizeof(sensors[0]));
+}
 
 static int64_t now_ns(void) {
     struct timespec_ t;
@@ -109,18 +153,39 @@ static int64_t now_ns(void) {
     return (int64_t)t.sec * 1000000000LL + t.nsec;
 }
 
-static int dev_activate(struct poll_device *d, int handle, int en) { if (handle == HANDLE_ACCEL) d->active = en; return 0; }
+static int known_handle(int h) { return h == HANDLE_ACCEL || (h >= HANDLE_MOTION && h <= HANDLE_MOTION_LAST); }
+
+static int trigger_type(int handle) {
+    switch (handle) {
+        case 2: return SENSOR_TYPE_SIGNIFICANT_MOTION;
+        case 3: return SENSOR_TYPE_PICK_UP_GESTURE;
+        case 4: return SENSOR_TYPE_WRIST_TILT_GESTURE;
+        case 5: return SENSOR_TYPE_STATIONARY_DETECT;
+        default: return SENSOR_TYPE_MOTION_DETECT;
+    }
+}
+
+static int dev_activate(struct poll_device *d, int handle, int en) {
+    if (handle == HANDLE_ACCEL) {
+        d->active = en;
+    } else if (handle >= HANDLE_MOTION && handle <= HANDLE_MOTION_LAST) {
+        if (en) d->trigger_mask |= 1u << handle;
+        else d->trigger_mask &= ~(1u << handle);
+    }
+    return 0;
+}
 static int dev_set_delay(struct poll_device *d, int handle, int64_t ns) { (void)d; (void)handle; (void)ns; return 0; }
 static int dev_batch(struct poll_device *d, int handle, int flags, int64_t p, int64_t t) { (void)d; (void)handle; (void)flags; (void)p; (void)t; return 0; }
 static int dev_flush(struct poll_device *d, int handle) {
     if (d->mi_layout) return 0;   /* a vendor call sits in this slot there */
-    if (handle != HANDLE_ACCEL) return -22;
+    if (!known_handle(handle)) return -22;
+    d->flush_handle = handle;
     d->flush_pending++;
     return 0;
 }
 static int dev_vendor(struct poll_device *d, int a, int b) { (void)d; (void)a; (void)b; return 0; }
 static int dev_batch_mi(struct poll_device *d, int handle, int flags, int64_t p, int64_t t) { (void)handle; (void)flags; (void)p; (void)t; d->mi_layout = 1; return 0; }
-static int dev_flush_mi(struct poll_device *d, int handle) { d->mi_layout = 1; if (handle != HANDLE_ACCEL) return -22; d->flush_pending++; return 0; }
+static int dev_flush_mi(struct poll_device *d, int handle) { d->mi_layout = 1; if (!known_handle(handle)) return -22; d->flush_handle = handle; d->flush_pending++; return 0; }
 static int dev_inject(struct poll_device *d, const struct sensors_event_t *e) { (void)d; (void)e; return -38; }
 
 static int dev_poll(struct poll_device *d, struct sensors_event_t *out, int count) {
@@ -128,13 +193,31 @@ static int dev_poll(struct poll_device *d, struct sensors_event_t *out, int coun
     for (;;) {
         if (d->flush_pending > 0) {
             d->flush_pending--;
+            int handle = d->flush_handle;
+            d->flush_handle = HANDLE_ACCEL;
             struct sensors_event_t *e = out;
             for (unsigned i = 0; i < sizeof(*e) / 4; i++) ((uint32_t *)e)[i] = 0;
             e->version = 3; /* META_DATA_VERSION */
             e->type = SENSOR_TYPE_META_DATA;
             ((int32_t *)e->data)[0] = META_DATA_FLUSH_COMPLETE; /* meta_data.what */
-            ((int32_t *)e->data)[1] = HANDLE_ACCEL;             /* meta_data.sensor */
+            ((int32_t *)e->data)[1] = handle;                   /* meta_data.sensor */
             return 1;
+        }
+        if (d->trigger_mask) {
+            int handle = HANDLE_MOTION;
+            while (handle <= HANDLE_MOTION_LAST && !(d->trigger_mask & (1u << handle))) handle++;
+            if (handle <= HANDLE_MOTION_LAST) {
+                /* one-shot: the framework expects the sensor to stop after its single event */
+                d->trigger_mask &= ~(1u << handle);
+                struct sensors_event_t *e = out;
+                for (unsigned i = 0; i < sizeof(*e) / 4; i++) ((uint32_t *)e)[i] = 0;
+                e->version = (int32_t)sizeof(*e);
+                e->sensor = handle;
+                e->type = trigger_type(handle);
+                e->timestamp = now_ns();
+                e->data[0] = 1.0f;
+                return 1;
+            }
         }
         int32_t rec[4];
         long n = d->fd >= 0 ? read(d->fd, rec, sizeof(rec)) : -1;
@@ -197,6 +280,8 @@ static int sensors_open(const struct hw_module *m, const char *id, struct hw_dev
 
 static struct hw_module_methods methods = { sensors_open };
 
+/* The loader (libhardware and the A10 multihal) looks the module up by HAL_MODULE_INFO_SYM_AS_STR,
+ * which is "HMI" (see hardware/libhardware/include/hardware/hardware.h). */
 EXPORT struct sensors_module HMI = {
     .common = {
         .tag = HARDWARE_MODULE_TAG,

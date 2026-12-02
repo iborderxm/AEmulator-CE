@@ -56,7 +56,9 @@ object ApexUnpacker {
                 }
             }
             val manifest = zip.getEntry("apex_manifest.pb")?.let { zip.getInputStream(it).use { s -> s.readBytes() } }
-            val name = manifest?.let(::moduleName) ?: pkg.name.removeSuffix(".apex").removeSuffix(".debug").removeSuffix(".release")
+            val jsonManifest = zip.getEntry("apex_manifest.json")?.let { zip.getInputStream(it).use { s -> s.readBytes() } }
+            val name = manifest?.let(::moduleName) ?: jsonManifest?.let { moduleName(String(it, Charsets.UTF_8)) }
+                ?: pkg.name.removeSuffix(".apex").removeSuffix(".debug").removeSuffix(".release")
             val home = File(apexDir, name)
             if (File(home, "apex_manifest.pb").isFile || File(home, "apex_manifest.json").isFile) return null
             val payload = zip.getEntry("apex_payload.img") ?: error("no apex_payload.img")
@@ -110,9 +112,14 @@ object ApexUnpacker {
                 img.delete()
             }
             if (manifest != null && !File(home, "apex_manifest.pb").isFile) File(home, "apex_manifest.pb").writeBytes(manifest)
+            if (jsonManifest != null && !File(home, "apex_manifest.json").isFile) File(home, "apex_manifest.json").writeBytes(jsonManifest)
             return name
         }
     }
+
+    /** Android 10 uses JSON instead of the later protobuf manifest. */
+    private fun moduleName(json: String): String? = Regex("\"name\"\\s*:\\s*\"([^\"]+)\"").find(json)
+        ?.groupValues?.get(1)?.takeIf { n -> n.all { it.isLetterOrDigit() || it == '.' || it == '_' } }
 
     /** apex_manifest.pb: field 1 (a string) is the module name */
     private fun moduleName(pb: ByteArray): String? {

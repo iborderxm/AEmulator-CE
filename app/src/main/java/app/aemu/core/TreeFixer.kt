@@ -445,6 +445,65 @@ class TreeFixer(
         String(File(root, "system/$lib/libgui.so").readBytes(), Charsets.ISO_8859_1).contains("invalid gralloc handle (at %p)")
     }.getOrDefault(false)
 
+    private data class VintfHal(val start: Int, val end: Int, val name: String, val versions: List<String>)
+
+    private val halBlockRegex = Regex("""<hal\b[^>]*>.*?</hal>""", RegexOption.DOT_MATCHES_ALL)
+
+    private fun vintfHalBlocks(text: String): List<VintfHal> = halBlockRegex.findAll(text).mapNotNull { m ->
+        val name = Regex("""<name>\s*([^<\s]+)\s*</name>""").find(m.value)?.groupValues?.get(1) ?: return@mapNotNull null
+        val versions = Regex("""<version>\s*([0-9.]+)\s*</version>""").findAll(m.value).map { it.groupValues[1] }.toList()
+        VintfHal(m.range.first, m.range.last, name, versions)
+    }.toList()
+
+    private fun vintfMajor(v: String): Int? = v.substringBefore('.').toIntOrNull()
+
+    private fun hasHalBlock(text: String): Boolean = halBlockRegex.containsMatchIn(text)
+
+    private fun removeHalBlocks(text: String, blocks: List<VintfHal>): String {
+        var out = text
+        for (b in blocks.sortedByDescending { it.start }) out = out.removeRange(b.start, b.end + 1)
+        return out
+    }
+
+    /**
+     * A fragment may declare a HAL the engine's manifest already names (Pixel 4 on 10: the firmware's power 1.3
+     * next to the engine's 1.0). libvintf of 10 refuses two <hal> elements of one package whose major versions
+     * match ("has a conflict"), and one refusal voids the whole device manifest: every HAL, the composer included,
+     * then has no transport at all, and surfaceflinger waits for its composer without end.
+     * A fragment may also declare a HAL no service here runs (10: thermal, whose Pixel service is named outside
+     * halWanted's pattern): a declared HAL that never registers makes a client's getService() retry without end.
+     * Either way the fragment is set aside with the other vendor files; what it declares beyond that stays.
+     */
+    private fun parkUnusableManifestFragments() {
+        if (!kernel.manifestFragmentsConflictAside && kernel.manifestFragmentsParked.isEmpty()) return
+        val mainFile = File(root, "vendor/etc/vintf/manifest.xml")
+        if (!mainFile.isFile) return
+        val mainHals = vintfHalBlocks(runCatching { mainFile.readText() }.getOrNull() ?: return).groupBy { it.name }
+        val parkedDir = File(root, "system/.aemu-parked")
+        for (f in File(root, "vendor/etc/vintf/manifest").listFiles().orEmpty()) {
+            if (!f.isFile || !f.name.endsWith(".xml") || isLink(f)) continue
+            val src = runCatching { f.readText() }.getOrNull() ?: continue
+            val blocks = vintfHalBlocks(src)
+            val conflicting = if (kernel.manifestFragmentsConflictAside) blocks.filter { b ->
+                val majors = mainHals[b.name].orEmpty().flatMap { h -> h.versions.mapNotNull(::vintfMajor) }.toSet()
+                b.versions.any { vintfMajor(it) in majors }
+            } else emptyList()
+            val unserved = blocks.filter { it.name in kernel.manifestFragmentsParked }
+            val aside = (conflicting + unserved).distinctBy { it.start }
+            if (aside.isEmpty()) continue
+            val rest = removeHalBlocks(src, aside)
+            val kept = File(parkedDir, "vendor#etc#vintf#manifest#${f.name}")
+            kept.parentFile?.mkdirs()
+            if (!kept.exists()) f.renameTo(kept) else f.delete()
+            if (hasHalBlock(rest)) {        // (what is left of the fragment keeps its own declarations)
+                f.writeText(rest)
+                f.setReadable(true, false)
+            }
+            log("${f.name}: ${aside.joinToString(", ") { it.name }} set aside (" +
+                (if (conflicting.isNotEmpty()) "it repeats the vendor manifest" else "no service here runs it") + ")")
+        }
+    }
+
     private fun installNative64() {
         // engines/n64-<kernel>: AOSP's own SurfaceFlinger for that release. The vendors' ones (MIUI's blur, Qualcomm's
         // ExSurfaceFlinger) need the GPU's GLES 2 and show no windows on the software renderer. For a Treble release
@@ -482,6 +541,9 @@ class TreeFixer(
         if (kernel.treble && !ownVendor) layers += kernel.gsiAssets
         val files = LinkedHashMap<String, String>()         // file name to the asset it comes from: later layers win
         for (dir in layers) for (n in runCatching { EngineAssets.list(ctx, dir) }.getOrNull().orEmpty()) files[n] = "$dir/$n"
+        // (a firmware's own health service may abort without its board's sysfs (10: Pixel 4 and the SM8150 UFS node):
+        // the generic one of the gsi layer serves, and its rc names the service the firmware's rc does, which is set aside)
+        if (ownVendor) for (n in kernel.ownVendorGsiFiles) files[n] = "${kernel.gsiAssets}/$n"
         // ...and what such a firmware keeps its own of comes back from where an earlier start put it aside
         if (ownVendor) for (n in kernel.firmwareOwn) {
             val parked = File(root, "system/.aemu-parked/$n")
@@ -570,6 +632,7 @@ class TreeFixer(
                 copied++
             }.onFailure { log("$n: ${it.message}") }
         }
+        parkUnusableManifestFragments()
         // SwiftShader's libEGL finds its GLES libraries by their own names, so the name this release's libEGL asks
         // for is a link to them
         if (kernel.eglName != "swiftshader") listOf(kernel.eglDir, "system/lib/egl").flatMap { File(root, it).listFiles().orEmpty().toList() }.filter { it.name.endsWith("_swiftshader.so") }.forEach { f ->

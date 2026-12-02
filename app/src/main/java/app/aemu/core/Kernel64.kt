@@ -159,6 +159,10 @@ enum class Kernel64(
     /** Engine HAL services that are NOT built for that old VNDK: the directory of their own libraries, by the asset
      *  name of the program (15: the audio@7.0 service, built for VNDK 34, which the system image itself carries) */
     val ownLibDirs: Map<String, String> = emptyMap(),
+    /** Files of the gsi layer an own-vendor firmware takes too, by asset name (10: the firmware's health service
+     *  aborts without its board's sysfs, Pixel 4's SM8150 UFS node among them; the generic one serves instead, and
+     *  its rc names the same service as the firmware's, whose rc is set aside). */
+    val ownVendorGsiFiles: List<String> = emptyList(),
     /** The pieces of the HAL manifest a firmware keeps next to it (vendor/etc/vintf/manifest/, 10+) are set aside
      *  with the manifest itself: they declare the board's HALs (Qualcomm's buffer mapper, composer and allocator),
      *  which the framework would then take before the engine's. */
@@ -197,6 +201,16 @@ enum class Kernel64(
     /** ...but for the fragments named so: an AIDL HAL of the firmware that does run here registers only when it is
      *  declared (14: system_server waits for the health HAL, which is AIDL from this release on) */
     val manifestFragmentsKept: List<String> = emptyList(),
+    /** The fragments and the engine's manifest are one device manifest to libvintf, and 10 refuses two <hal>
+     *  elements of one package whose major versions match; one refusal voids the whole manifest, every HAL's
+     *  transport reading as empty (Pixel 4 on 10: the firmware's power 1.3 next to the engine's 1.0). A fragment
+     *  that repeats a HAL of the engine's manifest is set aside (see TreeFixer). */
+    val manifestFragmentsConflictAside: Boolean = false,
+    /** HAL packages whose firmware fragments are set aside because no service here runs them (10: thermal, whose
+     *  Pixel service is named outside halWanted's android.hardware.*@x.y pattern; a declared HAL that never
+     *  registers makes a client's getService() retry without end — HardwarePropertiesManagerService's init among
+     *  them). */
+    val manifestFragmentsParked: List<String> = emptyList(),
     /** The firmware's generator of the linker configuration (11+) is run as on a Treble device, whatever
      *  ro.treble.enabled says to the rest of the system. */
     val trebleLinkerConfig: Boolean = false,
@@ -312,10 +326,21 @@ enum class Kernel64(
         // (MIUI's system_server and the touch controller's lockdown bytes: as on 8.1)
         procFiles = mapOf("tp_lockdown_info" to "4636320131320200\n"),
         // (a vendor's firmware of 10 has the VNDK of its own release only: as on 9)
-        propDefaults = mapOf("ro.vndk.version" to "29"), ownVendorUnderGsi = true,
+        propDefaults = mapOf("ro.vndk.version" to "29"), ownVendorUnderGsi = true, manifestFragmentsConflictAside = true,
+        // (biometrics do not work in the guest: the Pixel's face service crashes (139) without its hardware, and a
+        // fingerprint HAL is not there to run at all — neither is declared to a framework that would wait for them)
+        manifestFragmentsParked = listOf("android.hardware.thermal", "android.hardware.biometrics.face",
+            "android.hardware.biometrics.fingerprint"),
         // (a GSI of 10 has no health service, and system_server's BatteryService waits for one: the goldfish one of 11,
         // n64-29-gsi, with its HIDL libraries of its own)
         ownLibDirs = mapOf("vendor#bin#hw#android.hardware.health@2.0-service.goldfish" to "vendor/lib64/aemu-health"),
+        // (Pixel 4's health service aborts without the SM8150 UFS node of its board, which this guest cannot have
+        // (see run64.c: the image's fake sysfs first, then the phone's): the same generic service serves an
+        // own-vendor firmware, its rc naming the service the firmware's rc does, which is set aside below)
+        ownVendorGsiFiles = listOf("vendor#bin#hw#android.hardware.health@2.0-service.goldfish",
+            "vendor#etc#init#android.hardware.health@2.0-service.goldfish.rc",
+            "vendor#lib64#aemu-health#android.hardware.health@1.0.so",
+            "vendor#lib64#aemu-health#android.hardware.health@2.0.so"),
         // (the firmware's own 32-bit codec service and buffer mapper: as on 9)
         firmwareOwn = listOf("vendor#bin#hw#android.hardware.media.omx@1.0-service", "vendor#etc#init#android.hardware.media.omx@1.0-service.rc",
             "vendor#lib#libavservices_minijail_vendor.so", "vendor#lib#libmediacodecservice.so", "vendor#lib#libminijail_vendor.so",
@@ -325,7 +350,9 @@ enum class Kernel64(
         // one the engine brings.
         firmwareAside = listOf("vendor#lib64#hw#android.hardware.audio@5.0-impl.so", "vendor#lib64#hw#android.hardware.audio.effect@5.0-impl.so",
             // (the passthrough lookup takes any "-impl*.so": Qualcomm's one waits for the secure world forever)
-            "vendor#lib64#hw#android.hardware.keymaster@3.0-impl-qti.so")),
+            "vendor#lib64#hw#android.hardware.keymaster@3.0-impl-qti.so",
+            // (Pixel 4's health service aborts at the SM8150 UFS node: the generic one takes its place)
+            "vendor#etc#init#android.hardware.health@2.0-service.coral.rc")),
     // Android 11: starts as kernel 29
     A11("30", 30..30, webView64 = true, derivedIdentity = true, clientComposition = true, gpuBridge64 = true, oneIncludePolicy = true, webViewSingleProcess = true, registeredNetwork = true, treble = true, eglDir = "vendor/lib64/egl", gles = "2",
         absentFeatures = listOf("consumerir", "fingerprint", "nfc", "nfc.hce", "nfc.hcef", "bluetooth", "bluetooth_le"), trafficAccounting = true, noQemuPipe = true, binderVold = true,
