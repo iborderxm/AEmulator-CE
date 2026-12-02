@@ -330,11 +330,15 @@ enum class Kernel64(
         // (biometrics do not work in the guest: the Pixel's face service crashes (139) without its hardware, and a
         // fingerprint HAL is not there to run at all. The IR emitter, the eSE and the NFC controller are absent for
         // the same reason: a fragment that declares one of their HALs makes a client wait for a service that never
-        // registers, so those declarations are set aside with the file)
+        // registers, so those declarations are set aside with the file. CAS, the input classifier, the WiFi
+        // extension, the health storage HAL and atrace are declared by fragments of this firmware as well but have
+        // no counterpart here: the CAS service does start, and it is pure overhead (MediaCas serves TV, playback
+        // goes through drm), while the other four have no program at all)
         manifestFragmentsParked = listOf("android.hardware.thermal", "android.hardware.face",
             "android.hardware.fingerprint", "android.hardware.biometrics.face",
             "android.hardware.biometrics.fingerprint", "android.hardware.ir", "android.hardware.secure_element",
-            "android.hardware.nfc"),
+            "android.hardware.nfc", "android.hardware.cas", "android.hardware.input.classifier",
+            "android.hardware.health.storage", "android.hardware.atrace", "vendor.google.wifi_ext"),
         // (a GSI of 10 has no health service, and system_server's BatteryService waits for one: the goldfish one of 11,
         // n64-29-gsi, with its HIDL libraries of its own)
         ownLibDirs = mapOf("vendor#bin#hw#android.hardware.health@2.0-service.goldfish" to "vendor/lib64/aemu-health"),
