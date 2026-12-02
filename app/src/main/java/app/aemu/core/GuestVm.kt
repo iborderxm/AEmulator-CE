@@ -711,9 +711,14 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             }
             if (svc.name == "zygote" && kernel.apexStandIn && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 apexStandInList()
+                val ready = File(paths.root, "apex/.aemu-apex-ready").apply { delete() }
                 synchronized(procs) { procs.remove("aemu-apex") }?.let { runCatching { it.destroyForcibly() } }
                 startService(GuestService("aemu-apex", listOf("/system/bin/app_process",
                     "-Djava.class.path=/system/framework/aemu-stubs.jar", "/system/bin", "app.aemu.stub.ApexStub"), optional = true))
+                // system_server asks for apexservice as soon as it starts and the watchdog kills it after 60 s of
+                // waiting: the stub registers with the leftover of its own ART start, so zygote goes up only once
+                // it is there (a slow start must not cost the whole boot)
+                waitFor("apexservice", 180_000) { ready.isFile || !alive().contains("aemu-apex") }
             }
             // services the firmware's programs call unchecked and nothing here registers
             if (svc.name == "zygote" && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {

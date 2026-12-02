@@ -521,6 +521,60 @@ static void own_put(long nr, long where, long uid, long gid) {        // nr: NR_
 
 static long trap2(long nr, long *a, void *uc, char **pbp);
 
+// The page size the image was built with. Devices whose kernel runs 16 KB pages ship libraries, a linker and a
+// runtime aligned to 16 KB: ART then keeps its boot image and relocations on 16 KB boundaries and refuses a 4 KB
+// layout (kElfSegmentAlignment). The alignment of the program's ELF segments tells the two apart. Android 15 is
+// not a reliable sign by itself: a 15 GSI can still be a 4 KB build.
+static int g_psz;
+static int guest_psz(void) {
+    if (g_psz) return g_psz;
+    g_psz = 4096;
+    static const char *const cand[] = { "/system/bin/app_process64", "/system/lib64/libc.so",
+                                        "/apex/com.android.runtime/lib64/bionic/libc.so", 0 };
+    static u8 h[1024];
+    for (int i = 0; cand[i]; i++) {
+        char p[PATH_MAX];
+        u64 n = slen(cand[i]);
+        if (g_rootlen + n + 1 > sizeof p) continue;
+        memcpy(p, g_root, g_rootlen); memcpy(p + g_rootlen, cand[i], n + 1);
+        long fd = S4(NR_openat, AT_FDCWD, p, 0, 0);
+        if (fd < 0) continue;
+        long got = S3(NR_read, fd, h, sizeof h);
+        S1(NR_close, fd);
+        if (got < 64 || h[0] != 0x7f || h[1] != 'E' || h[2] != 'L' || h[3] != 'F') continue;
+        u64 phoff = *(u64 *)(h + 0x20), phent = *(u16 *)(h + 0x36), phnum = *(u16 *)(h + 0x38);
+        for (u64 k = 0; k < phnum && phoff + (k + 1) * phent <= (u64)got; k++) {
+            u8 *ph = h + phoff + k * phent;
+            if (*(u32 *)ph != 1 /*PT_LOAD*/) continue;
+            u64 al = *(u64 *)(ph + 48);
+            if (al > 4096 && al <= 0x10000) g_psz = (int)al;
+        }
+        if (g_psz != 4096) break;
+    }
+    return g_psz;
+}
+
+// A 16 KB image gets every mapping on a 16 KB boundary. The kernel here maps with 4 KB pages and honours no
+// alignment hint, so a mapping is taken oversized, re-made MAP_FIXED inside its own 16 KB-aligned interior with
+// the same offset (the payload still lands where the caller expects it) and the slack is returned. The address
+// never leaves the engine, so nothing can take it in between; when the re-make fails the plain call is made.
+static long mmap16(long nr, long *a) {
+    u64 len = (u64)a[1];
+    u64 want = ((len + 0x3fffUL) & ~0x3fffUL) + 0x4000UL;
+    long p = S6(nr, a[0], want, a[2], a[3], a[4], a[5]);
+    if (p < 0 && p > -4096) return p;
+    u64 base = ((u64)p + 0x3fffUL) & ~0x3fffUL;
+    long r = S6(nr, base, len, a[2], (a[3] | 0x10 /*MAP_FIXED*/) & ~0x100000UL /*MAP_FIXED_NOREPLACE*/, a[4], a[5]);
+    if ((u64)r == base) {
+        if (base > (u64)p) S2(NR_munmap, p, base - (u64)p);
+        u64 keep = base + ((len + 0xfffUL) & ~0xfffUL);
+        if (keep < (u64)p + want) S2(NR_munmap, keep, (u64)p + want - keep);
+        return (long)base;
+    }
+    S2(NR_munmap, p, want);
+    return S6(nr, a[0], len, a[2], a[3], a[4], a[5]);
+}
+
 static long trap(long nr, long *a, void *uc) {
     char *pb = 0;
     long r = trap2(nr, a, uc, &pb);
@@ -771,7 +825,12 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
         if (((a[1] >> 8) & 0xff) == 'b' && is_binder_fd((int)a[0])) return binder_ioctl((int)a[0], (u32)a[1], (u64)a[2]);
         return S3(nr, a[0], a[1], a[2]);
     case NR_mmap:
-        if (a[2] == 1 && is_binder_fd((int)a[4])) return binder_mmap((u64)a[0], (u64)a[1], a[3]);
+        if (a[2] == 1 && is_binder_fd((int)a[4])) return binder_mmap((int)a[4], (u64)a[0], (u64)a[1], a[3]);
+        // 16 KB page builds: mappings the caller does not pin get a 16 KB-aligned address (see mmap16), and so do
+        // large file mappings such as the boot images. Small segment mappings are left to the linker, which places
+        // them inside its own reservation and expects the address it asked for.
+        if (!g_is32 && guest_psz() == 0x4000 && !(a[3] & 0x10 /*MAP_FIXED*/) &&
+            (a[4] == -1 || (u64)a[1] >= 0x40000UL)) return mmap16(nr, a);
         if (g_is32 && a[2] == 1 && g_props[0] && (int)a[4] >= 0) {
             // 32-bit programs only have the GLES 1 renderer: in their (private) view of the property area the
             // "GLES 2 is there" flag reads 0, so their windows are drawn without hwui. Only that page is a copy.
@@ -1087,8 +1146,12 @@ static void install_filter(void) {
     f[n++] = LD(24); f[n++] = JEQ(0, 0, L_TRAP);
     f[n++] = LD(28); f[n++] = JEQ(0, L_ALLOW, L_TRAP);
     AT(L_MMAP);                                                 // read-only file mappings: the binder buffer is one
-    f[n++] = LD(32); f[n++] = JEQ(1, 0, L_ALLOW);
-    f[n++] = LD(48); f[n++] = JEQ(0xffffffffu, L_ALLOW, L_TRAP);
+    if (guest_psz() == 0x4000) {
+        f[n++] = RET(TRAP);                                     // 16 KB image: anonymous mappings get the alignment below
+    } else {
+        f[n++] = LD(32); f[n++] = JEQ(1, 0, L_ALLOW);
+        f[n++] = LD(48); f[n++] = JEQ(0xffffffffu, L_ALLOW, L_TRAP);
+    }
     AT(L_TRAP); f[n++] = RET(TRAP);
     AT(L_ALLOW); f[n++] = RET(ALLOW);
 #undef AT

@@ -1670,8 +1670,11 @@ class TreeFixer(
     /** Экран не гаснет, данные «включены»: прямо в базе настроек (есть после первой загрузки). */
     fun noScreenSleep() {
         val db = File(root, "data/data/com.android.providers.settings/databases/settings.db")
-        if (!db.isFile && img.api >= 23 && kernel.xmlSettings) { xmlSettings(); disableSetupWizards(); return }
-        if (!db.isFile) return
+        // settings.db отсутствует при первом запуске (PMS создаёт его позже). Пишем XML-файлы настроек —
+        // PMS читает их как fallback, и device_provisioned==1 срабатывает ещё до того, как wizard успеет стартовать.
+        // Это критично для API 12+, где заводские settings_*.xml уже лежат в формате ABX (бинарном): xmlSettings()
+        // заменяет их на текстовый формат с нужными значениями.
+        if (!db.isFile) { xmlSettings(); disableSetupWizards(); return }
         runCatching {
             SQLiteDatabase.openDatabase(db.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { d ->
                 fun put(table: String, name: String, value: String) {
@@ -1703,6 +1706,11 @@ class TreeFixer(
      * 6.0 keeps the settings as XML files, one per table (data/system/users/0/settings_<table>.xml). The same values
      * as for the database: the screen stays on, and the device counts as set up, without which the setup wizard
      * stays the home screen.
+     *
+     * 12+ also carries these files, but in binary ABX format (factory default). A plain readText returns gibberish,
+     * and there is no "</settings>" tag to find. When the file is not valid text XML we delete it and write a fresh
+     * one with the keys we need — PackageManager reads text XML as a fallback before migrating to ABX, so
+     * device_provisioned=1 is picked up on the very first boot and the setup wizard never runs.
      */
     private fun xmlSettings() {
         val values = listOf(
@@ -1715,42 +1723,65 @@ class TreeFixer(
         )
         for ((table, list) in values.groupBy { it.first }) {
             val f = File(root, "data/system/users/0/settings_$table.xml")
-            var xml = runCatching { f.readText() }.getOrNull() ?: continue
-            if (!xml.contains("</settings>")) continue
-            val before = xml
-            for ((_, name, value) in list) {
-                val m = Regex("(<setting id=\"[0-9]+\" name=\"${Regex.escape(name)}\" value=\")[^\"]*\"").find(xml)
-                if (m != null) { xml = xml.replaceRange(m.range, m.groupValues[1] + value + "\""); continue }
-                val id = (Regex("<setting id=\"([0-9]+)\"").findAll(xml).maxOfOrNull { it.groupValues[1].toInt() } ?: 0) + 1
-                xml = xml.replace("</settings>", "  <setting id=\"$id\" name=\"$name\" value=\"$value\" package=\"android\" />\n</settings>")
+            val text = runCatching { f.readText() }.getOrNull()
+            var xml = text?.takeIf { it.contains("</settings>") }
+            if (xml == null) {
+                // ABX or missing — rewrite with a minimal valid document
+                f.delete()
+                val entries = list.mapIndexed { i, (_, name, value) ->
+                    "  <setting id=\"${i + 1}\" name=\"$name\" value=\"$value\" package=\"android\" />"
+                }
+                val fresh = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<settings version=\"2\">\n" +
+                    entries.joinToString("\n") + "\n</settings>\n"
+                runCatching { f.parentFile?.mkdirs(); f.writeText(fresh) }.onFailure { log("settings_$table.xml: ${it.message}") }
+                continue
             }
-            if (xml != before) runCatching { f.writeText(xml) }.onFailure { log("settings_$table.xml: ${it.message}") }
+            // xml is non-null here; smart cast fails for var so shadow with val
+            val doc: String = xml
+            var out = doc
+            for ((_, name, value) in list) {
+                val m = Regex("(<setting id=\"[0-9]+\" name=\"${Regex.escape(name)}\" value=\")[^\"]*\"").find(out)
+                if (m != null) { out = out.replaceRange(m.range, m.groupValues[1] + value + "\""); continue }
+                val id = (Regex("<setting id=\"([0-9]+)\"").findAll(out).maxOfOrNull { it.groupValues[1].toInt() } ?: 0) + 1
+                out = out.replace("</settings>", "  <setting id=\"$id\" name=\"$name\" value=\"$value\" package=\"android\" />\n</settings>")
+            }
+            if (out != doc) runCatching { f.writeText(out) }.onFailure { log("settings_$table.xml: ${it.message}") }
         }
     }
 
     /** Отключает пакеты мастеров первого запуска в package-restrictions.xml (enabled="2" = выключен). */
     private fun disableSetupWizards() {
-        val f = File(root, "data/system/users/0/package-restrictions.xml")
-        if (!f.isFile) return
-        // packages.xml, а не packages.list: в списке нет пакетов с общим системным uid (мастер Samsung)
-        val pkgs = runCatching { File(root, "data/system/packages.xml").readText() }.getOrNull() ?: return
-        val targets = SETUP_WIZARDS.filter { pkgs.contains("<package name=\"$it\"") }
+        val restrictions = File(root, "data/system/users/0/package-restrictions.xml")
+        // packages.xml is ABX (binary) on API 12+, so plain readText() returns gibberish and we can't detect which
+        // wizards are present. Simply disable all known first-run wizards unconditionally — if none of them is
+        // installed the entries are harmless; if any is present it will be disabled at the very first boot.
+        var xml = runCatching { restrictions.readText() }.getOrNull()?.takeIf { it.contains("</package-restrictions>") }
+        val targets: List<String> = if (xml != null) {
+            val pkgs = runCatching { File(root, "data/system/packages.xml").readText() }.getOrNull()
+            if (pkgs != null && pkgs.contains("<package")) SETUP_WIZARDS.filter { pkgs.contains("<package name=\"$it\"") }
+            else SETUP_WIZARDS   // packages.xml is ABX → just disable all known wizards
+        } else {
+            xml = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<package-restrictions>\n</package-restrictions>\n"
+            SETUP_WIZARDS
+        }
         if (targets.isEmpty()) return
-        var xml = runCatching { f.readText() }.getOrNull() ?: return
+        // xml is non-null here (either was valid text xml, or we just assigned a fresh document above)
+        val doc: String = xml
+        var out = doc
         var changed = false
         for (p in targets) {
             val open = Regex("<pkg name=\"${Regex.escape(p)}\"([^>]*?)(/?)>")
-            val m = open.find(xml)
+            val m = open.find(out)
             if (m == null) {
-                xml = xml.replace("</package-restrictions>", "    <pkg name=\"$p\" enabled=\"2\" />\n</package-restrictions>")
+                out = out.replace("</package-restrictions>", "    <pkg name=\"$p\" enabled=\"2\" />\n</package-restrictions>")
                 changed = true
             } else if (!m.groupValues[1].contains("enabled=\"2\"")) {
                 val attrs = m.groupValues[1].replace(Regex(" enabled=\"\\d\""), "")
-                xml = xml.replaceRange(m.range, "<pkg name=\"$p\"$attrs enabled=\"2\"${m.groupValues[2]}>")
+                out = out.replaceRange(m.range, "<pkg name=\"$p\"$attrs enabled=\"2\"${m.groupValues[2]}>")
                 changed = true
             }
         }
-        if (changed) runCatching { f.writeText(xml); log("setup wizard disabled: ${targets.joinToString()}") }
+        if (changed) runCatching { restrictions.delete(); restrictions.writeText(out); log("setup wizard disabled: ${targets.joinToString()}") }
     }
 
     /**

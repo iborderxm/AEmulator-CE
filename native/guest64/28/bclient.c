@@ -49,12 +49,25 @@ static struct bth { int tid, bfd, sock; char *scratch; } g_bth[NTH];
 // A received descriptor belongs both to the guest and to its transaction buffer. Track which side closes it first:
 // BC_FREE_BUFFER must not close an integer that the guest already released and the kernel may have reused elsewhere.
 struct bhdr { u64 size, id, fd_offset, nfds; u32 used, big; u64 pad; };
-static u64 g_bmap, g_bmap_size;
+#define NMAP 8
+static u64 g_bmap[NMAP], g_bmap_size[NMAP];     // the buffer mapping of each descriptor (binder, hwbinder, vndbinder)
+static int bslot(int bfd) { for (int i = 0; i < 8; i++) if (g_bfds[i] == bfd + 1) return i; return 0; }
 static volatile int g_block;
 static int g_abi_logged;                        // the guest's binder ABI was reported once
 
-static void block(void) { while (__atomic_exchange_n(&g_block, 1, __ATOMIC_ACQUIRE)) S0(NR_sched_yield); }
-static void bunlock(void) { __atomic_store_n(&g_block, 0, __ATOMIC_RELEASE); }
+// The tables below are shared by the threads of one process. A signal handler runs on the thread that took the
+// lock, and a fault or abort inside a call makes the guest call binder again from that handler: the second entry
+// must not wait for the first. The holder is remembered by tid and re-entered by its own thread.
+static int g_block_depth;                       // how many times the holder took the lock
+static void block(void) {
+    int me = (int)S0(NR_gettid);
+    if (__atomic_load_n(&g_block, __ATOMIC_ACQUIRE) == me) { __atomic_add_fetch(&g_block_depth, 1, __ATOMIC_RELAXED); return; }
+    while (__atomic_exchange_n(&g_block, me, __ATOMIC_ACQUIRE)) S0(NR_sched_yield);
+    __atomic_store_n(&g_block_depth, 1, __ATOMIC_RELAXED);
+}
+static void bunlock(void) {
+    if (__atomic_sub_fetch(&g_block_depth, 1, __ATOMIC_RELAXED) == 0) __atomic_store_n(&g_block, 0, __ATOMIC_RELEASE);
+}
 
 #define NFO 4096
 static struct bfo { int guest, state; struct bhdr *h; } g_bfo[NFO];  // state: 1 open, 0 guest closed, -1 buffer closed
@@ -117,12 +130,13 @@ static long bmap32(u64 addr, u64 len, long flags) {
     return -ENOMEM;
 }
 
-static void *balloc(u64 n, u64 id, u64 fd_offset, u64 nfds) {
+static void *balloc(int bfd, u64 n, u64 id, u64 fd_offset, u64 nfds) {
     n = (n + 15) & ~15UL;
+    int s = bslot(bfd);
     block();
-    if (g_bmap) {
-        u64 end = g_bmap + g_bmap_size;
-        for (struct bhdr *h = (struct bhdr *)g_bmap; (u64)h < end;) {
+    if (g_bmap[s]) {
+        u64 end = g_bmap[s] + g_bmap_size[s];
+        for (struct bhdr *h = (struct bhdr *)g_bmap[s]; (u64)h < end;) {
             struct bhdr *nx = (struct bhdr *)((u64)(h + 1) + h->size);
             if (!h->used) {
                 while ((u64)nx < end && !nx->used) { h->size += sizeof *nx + nx->size; nx = (struct bhdr *)((u64)(h + 1) + h->size); }
@@ -217,7 +231,7 @@ static long binder_open(long flags, const char *dev_name) {
     if (g_bpid != pid) {                        // a fresh process (or a fork child): nothing is inherited
         memset(g_bth, 0, sizeof g_bth); memset(g_bfds, 0, sizeof g_bfds);
         memset(g_bfd_socks, 0, sizeof g_bfd_socks);
-        g_bmap = 0; g_block = 0; g_bpid = pid; g_abi_logged = 0;
+        memset(g_bmap, 0, sizeof g_bmap); memset(g_bmap_size, 0, sizeof g_bmap_size); g_block = 0; g_block_depth = 0; g_bpid = pid; g_abi_logged = 0;
     }
     long s = bconnect(1, (flags & 02000000) != 0, -1, target_sock);
     if (s < 0) return s;
@@ -231,14 +245,15 @@ static long binder_open(long flags, const char *dev_name) {
     return s;
 }
 
-static long binder_mmap(u64 addr, u64 len, long flags) {
+static long binder_mmap(int bfd, u64 addr, u64 len, long flags) {
     // qemu-arm maps at an address of its choice (MAP_FIXED inside the guest's 4 GB): keep it
     long r = g_is32 ? bmap32(addr, len, flags) : (long)S6(NR_mmap, addr, len, 3, 0x22 | (flags & 0x10), -1, 0);
     if (r < 0) return r;
     u64 m = (u64)r;
+    int s = bslot(bfd);
     block();
     struct bhdr *h = (struct bhdr *)m; h->size = len - sizeof *h; h->used = 0; h->big = 0;
-    g_bmap = m; g_bmap_size = len;
+    g_bmap[s] = m; g_bmap_size[s] = len;
     bunlock();
     return (long)m;
 }
@@ -355,7 +370,7 @@ static long bread(struct bth *t, struct bwr *w) {
         u64 dsz = A8(h.data_size), total = dsz + h.offsets_size + h.extra_size;
         u64 fd_offset = total ? total : 8;
         u64 nfds_stored = (u64)nfds - !!(h.flags & F_BIG);  // the large-payload memfd is closed after pread
-        char *buf = balloc(fd_offset + nfds_stored * sizeof(int), h.id, fd_offset, nfds_stored);
+        char *buf = balloc(t->bfd, fd_offset + nfds_stored * sizeof(int), h.id, fd_offset, nfds_stored);
         if (!buf) {
             for (int i = 0; i < nfds; i++) S1(NR_close, fds[i]);
             return -ENOMEM;

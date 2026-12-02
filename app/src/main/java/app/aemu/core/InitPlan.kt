@@ -128,6 +128,11 @@ object InitPlan {
         Rule("zygote_secondary", minApi = 21),
     )
 
+    /** Scale down the fixed delays for modern images: the 2000ms after surfaceflinger was needed for Android 4.x
+     *  when services really started one at a time and surfaceflinger had to paint before zygote could fork.
+     *  On 8+ everything is a binder process and parallel start is fine. */
+    private fun scaledDelay(delay: Long, api: Int): Long = if (api >= 30) delay / 4 else if (api >= 26) delay / 2 else delay
+
     /**
      * The HALs the vendor manifest promises. The engine installs its own manifest (the vendor side may belong to
      * someone else's device), and surfaceflinger, keystore and system_server wait for exactly those without a
@@ -203,48 +208,43 @@ object InitPlan {
             if (api in 1 until r.minApi) continue
             if (r.name == "zygote_secondary" && (rc.setprops["ro.zygote"] == "zygote64" || !File(root, "system/bin/app_process32").isFile)) continue
             val found = (listOf(r.name) + r.alt).firstNotNullOfOrNull { rc.services[it] }
+            val ruleDelay = scaledDelay(r.delayMs, api)
             var def = found?.let { toService(it, r) } ?: defaults(r.name, api, root)?.let {
-                it.copy(waitSocket = r.waitSocket, delayMs = r.delayMs, restart = r.restart)
+                it.copy(waitSocket = r.waitSocket, delayMs = ruleDelay, restart = r.restart)
             } ?: continue
             // 8.0+ installd is a binder service: there is no socket to wait for
-            if (r.name == "installd" && api >= 26) def = def.copy(waitSocket = null, delayMs = 300)
+            if (r.name == "installd" && api >= 26) def = def.copy(waitSocket = null, delayMs = scaledDelay(300, api))
             // 10+: netd is reached over binder too
-            if (r.name == "netd" && api >= 29) def = def.copy(waitSocket = null, delayMs = 500)
+            if (r.name == "netd" && api >= 29) def = def.copy(waitSocket = null, delayMs = scaledDelay(500, api))
             if (!File(root, def.argv.first().removePrefix("/")).isFile) continue
             out.add(def)
         }
         // вендорские демоны: system_server прошивок Samsung/HTC/LG ждёт их службы (tvout и т.п.)
         val known = ORDER.flatMap { listOf(it.name) + it.alt }.toSet() + setOf("surfaceflinger")
+        // modern firmware: most vendor extras start in parallel, no need to sleep 200ms between each
+        val extraDelay = if (api >= 30) 50L else if (api >= 26) 100L else 200L
+        val halDelay = if (api >= 30) 30L else if (api >= 26) 50L else 100L
         val extras = rc.services.values.filter { sv ->
             val bin = sv.argv.first()
             val base = bin.substringAfterLast('/')
-            // (a HAL marked oneshot is one its client restarts: the audio service)
+            // init starts class charger only in the offline charging mode; the emulator always boots the system
+            sv.cls != "charger" &&
             !sv.disabled && (!sv.oneshot || bin.substringBeforeLast('/').endsWith("/bin/hw")) && sv.name !in known && sv.name !in SKIP && base !in SKIP_BIN &&
-                // префиксом совпадают только явные «xxx_» и длинные имена: иначе «sh» отсекал бы shelld (MIUI) и т.п.
-                // Samsung's sensorhubservice is a binder service system_server waits for without a timeout (S4/S5 TouchWiz), not a sensor daemon
                 (base == "sensorhubservice" || SKIP_BIN.none { base == it || ((it.endsWith("_") || it.length >= 5) && base.startsWith(it)) }) && !base.endsWith(".sh") &&
-                // (10+: the software codec service is a program of its APEX module)
                 (bin.startsWith("/system/bin/") || bin.startsWith("/system/xbin/") || bin.startsWith("/vendor/bin/") || bin.startsWith("/apex/")) &&
                 File(root, bin.removePrefix("/")).isFile
-        }.map { sv -> GuestService(sv.name, sv.argv, sv.sockets.toMap(), delayMs = 200, optional = true,
-            // the camera service connects to itself (the API 1 parameters of each camera) and trusts that call only
-            // from its own uid or the media one, never from root
-            // (the program exists from 7.0 on, and 7.x checks the same way)
+        }.map { sv -> GuestService(sv.name, sv.argv, sv.sockets.toMap(), delayMs = extraDelay, optional = true,
             uid = if (sv.name == "cameraserver") 1047 else 0, gid = if (sv.name == "cameraserver") 1047 else 0,
-            // 8.0+: a service without a class is in none of the classes init starts (the WebView zygotes, which
-            // system_server starts itself for the ABI of the WebView package)
             onDemand = api >= 26 && sv.cls == "default") }
         // Treble (8.0+): the HALs are programs of their own (/vendor/bin/hw), and surfaceflinger, keystore and
         // system_server wait for the ones the vendor manifest lists: they go up right after the service managers.
-        // Only the manifest ones are started: an image's vendor side carries HALs of its own hardware and newer
-        // duplicates of the same interfaces, and every one of them is a process (and, if it aborts, three restarts).
         val decls = halDecls(root)
         val (hw, other) = extras.partition { it.argv.first().substringBeforeLast('/').endsWith("/bin/hw") }
         val (hals, aside) = if (decls.isEmpty()) hw to emptyList()
                             else hw.partition { halWanted(it.argv.first(), decls) }
         if (aside.isNotEmpty()) log?.invoke("vendor HALs not in the manifest, not started: " + aside.joinToString(", ") { it.name })
         val sf = out.indexOfFirst { it.name == "surfaceflinger" }.let { if (it < 0) out.size else it }
-        out.addAll(sf, hals.map { it.copy(delayMs = 100, optional = false) })
+        out.addAll(sf, hals.map { it.copy(delayMs = halDelay, optional = false) })
         val z = out.indexOfFirst { it.name == "zygote" }.let { if (it < 0) out.size else it }
         out.addAll(z, other)
         return out

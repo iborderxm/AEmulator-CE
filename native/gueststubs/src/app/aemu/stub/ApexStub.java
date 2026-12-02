@@ -83,6 +83,16 @@ public final class ApexStub {
         });
         System.out.println("aemu-apex: " + all.length + " modules");
         System.out.flush();
+        // The engine waits for this file before it starts zygote: the package manager asks for apexservice at once
+        // and the watchdog kills system_server after 60 s when it is not there yet.
+        try {
+            java.io.FileOutputStream ready = new java.io.FileOutputStream("/apex/.aemu-apex-ready");
+            ready.write('1');
+            ready.close();
+        } catch (Exception e) {
+            System.out.println("aemu-apex: marker: " + e);
+            System.out.flush();
+        }
         Looper.loop();
     }
 

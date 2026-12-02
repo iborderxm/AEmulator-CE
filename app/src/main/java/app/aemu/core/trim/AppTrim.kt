@@ -60,7 +60,7 @@ object AppTrim {
     const val GROUP_GOOGLE = "google"
 
     /** partitions and the app subdirectories in them */
-    private val PARTS = listOf(
+    internal val PARTS = listOf(
         "system", "system/product", "system/system_ext",
         "product", "system_ext", "vendor", "odm",
     )

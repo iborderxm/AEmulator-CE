@@ -162,24 +162,31 @@ class Importer(
         streamOf(src).use { i -> whole.outputStream().use { o -> i.copyTo(o, 1 shl 20) } }
         try {
             com.github.junrar.Archive(whole).use { a ->
-                val nested = ArrayList<Pair<File, String>>()
+                val nested = ArrayList<Triple<File, String, String?>>()
                 for (fh in a.fileHeaders) {
                     if (cancelled) throw IOException("cancelled")
                     if (fh.isDirectory) continue
                     val n = fh.fileName.replace('\\', '/')
                     val base = n.substringAfterLast('/')
+                    val mount = if (base.matches(SYSTEM_IMAGE)) "system" else mountOf(base)
                     when {
                         n.startsWith("system/") -> { a.getInputStream(fh).use { writeFile(n, it, null) }; gotSystem = true }
-                        base.equals("boot.img", true) -> a.getInputStream(fh).use { takeBoot(it.readBytes()) }
+                        base.equals("boot.img", true) || base.equals("init_boot.img", true) -> a.getInputStream(fh).use { takeBoot(it.readBytes()) }
                         base.equals("recovery.img", true) && fh.fullUnpackSize < 512_000_000 -> a.getInputStream(fh).use { recovery = it.readBytes() }
-                        base.matches(SYSTEM_IMAGE) || base.matches(Regex("(?i).*\\.(zip|7z|tar|md5|tgz|gz|xz|pac|ftf|sin|kdz|dz|new\\.dat|transfer\\.list)")) && fh.fullUnpackSize > 20_000_000 ->
-                            nested.add(a.getInputStream(fh).use { spill(it, base) } to base)
+                        mount != null ||
+                            base.matches(Regex("(?i).*\\.(zip|7z|tar|md5|tgz|gz|xz|pac|ftf|sin|kdz|dz|new\\.dat|transfer\\.list)")) && fh.fullUnpackSize > 20_000_000 ->
+                            nested.add(Triple(a.getInputStream(fh).use { spill(it, base) }, base, mount))
                     }
                     onProgress("Extracting: $base", -1f)
                 }
-                for ((f, base) in nested) {
-                    try { FileChannel.open(f.toPath(), StandardOpenOption.READ).use { c -> handle(ChannelSource(c), c, base, depth + 1) } }
-                    finally { f.delete() }
+                for ((f, nm, mount) in nested) {
+                    try {
+                        FileChannel.open(f.toPath(), StandardOpenOption.READ).use { c ->
+                            val src = ChannelSource(c)
+                            if (mount == null) handle(src, c, nm, depth + 1)
+                            else importImage(if (SparseSource.probe(src)) SparseSource(listOf(src)) else src, mount)
+                        }
+                    } finally { f.delete() }
                 }
             }
         } finally { whole.delete() }
@@ -264,8 +271,11 @@ class Importer(
     }
 
     private var zipChannel: FileChannel? = null
-    /** partition images spilled out of a nested zip, imported only after that zip's temp file is gone (disk peak) */
-    private var deferred: MutableList<Pair<File, String>>? = null
+    /**
+     * entries of a nested zip unpacked only after that zip's temp file is gone (disk peak): a partition image with
+     * the mount point it belongs to, or null for anything else (a payload.bin, a tar), which is handed to [handle].
+     */
+    private var deferred: MutableList<Triple<File, String, String?>>? = null
 
     private fun importZip(ch: FileChannel, name: String, depth: Int) {
         val zip = ZipFile.builder().setSeekableByteChannel(ch).get()
@@ -307,15 +317,16 @@ class Importer(
                     zip.getInputStream(e).use { writeFile(n, it, e.unixMode.takeIf { m -> m != 0 }) }
                     gotSystem = true
                 }
-                base.equals("boot.img", true) || inFw && base.matches(Regex("(?i)boot(_a)?\\.img")) ||
+                base.equals("boot.img", true) || base.equals("init_boot.img", true) ||
+                inFw && base.matches(Regex("(?i)boot(_a)?\\.img")) ||
                 base.matches(Regex("(?i)boot(_signed)?")) ||
                     base.equals("kernel-qemu", true) || base.equals("kernel", true) ->
                     zip.getInputStream(e).use { takeBoot(it.readBytes()) }
                 base.equals("recovery.img", true) || inFw && base.matches(Regex("(?i)recovery(_a)?\\.img")) ||
                 base.matches(Regex("(?i)recovery(_signed)?")) ->
                     if (e.size < 512_000_000) zip.getInputStream(e).use { recovery = it.readBytes() }
-                inFw && base.matches(Regex("(?i)super(\\.sparse)?\\.img")) -> withEntrySource(zip, e) { importImage(it, "system") }
-                base.matches(Regex("(?i)system(_signed)?")) -> withEntrySource(zip, e) { importImage(it, "system") }
+                inFw && base.matches(Regex("(?i)super(\\.sparse)?\\.img")) -> withEntrySource(zip, e, "system") { importImage(it, "system") }
+                base.matches(Regex("(?i)system(_signed)?")) -> withEntrySource(zip, e, "system") { importImage(it, "system") }
                 /*
                  * system.img as a plain entry of the archive.
                  *
@@ -330,20 +341,23 @@ class Importer(
                  * matched with SYSTEM_IMAGE, the pattern the tar paths already use
                  * (system.img, system.ext4.img, factoryfs.img, system.yaffs2, super.img...).
                  */
-                base.matches(SYSTEM_IMAGE) -> withEntrySource(zip, e) { importImage(it, "system") }
-                inFw && base.matches(Regex("(?i)(system|vendor|product|system_ext|odm)(\\.sparse)?\\.img")) -> {
-                    val part = base.substringBefore('.').lowercase()
-                    withEntrySource(zip, e) {
-                        runCatching { importImage(it, if (part == "vendor" || part == "odm") part else "system/$part") }
-                            .onFailure { err -> log("$part.img: ${err.message}") }
+                base.matches(SYSTEM_IMAGE) -> withEntrySource(zip, e, "system") { importImage(it, "system") }
+                /*
+                 * A partition image of its own. With dynamic partitions (10+) a factory zip carries system_ext,
+                 * product, vendor, odm and the *_dlkm images as separate files; earlier releases only knew them
+                 * inside firmware-update/, so the aosp15 factory package lost product and vendor_dlkm and put
+                 * system_ext and system_dlkm on top of /system.
+                 */
+                mountOf(base) != null -> {
+                    val mount = mountOf(base)!!
+                    withEntrySource(zip, e, mount) {
+                        runCatching { importImage(it, mount) }.onFailure { err -> log("$base: ${err.message}") }
                     }
                 }
-                base.equals("payload.bin", true) -> withEntrySource(zip, e) { importPayload(it) }
+                base.equals("payload.bin", true) -> withEntrySource(zip, e, null) { importPayload(it) }
                 // Sony .ftf: system.sin is the system partition, kernel.sin the kernel with the ramdisk
                 base.matches(Regex("(?i)(system|kernel|boot)(\\.[a-z0-9_-]+)*\\.sin")) && !(gotSystem && base.startsWith("system", true)) ->
                     zip.getInputStream(e).use { importSin(it, base) }
-                base.matches(Regex("(?i)vendor(\\.ext4)?\\.img")) ->
-                    withEntrySource(zip, e) { runCatching { importImage(if (SparseSource.probe(it)) SparseSource(listOf(it)) else it, "vendor") } }
                 base.lowercase().endsWith(".zip") && (base.startsWith("image-") || depth == 0 && e.size > 50_000_000) -> {
                     handleNestedZip(spillEntry(zip, e), base, depth)
                 }
@@ -390,7 +404,7 @@ class Importer(
             }
             // a Treble OTA (8.0+) carries the vendor partition the same way; the firmware's apps and overlays live there.
             // With dynamic partitions (10+) product, system_ext and odm come as their own data files too.
-            for (p in listOf("vendor", "product", "system_ext", "odm")) {
+            for (p in listOf("vendor", "product", "system_ext", "odm", "system_dlkm", "vendor_dlkm", "odm_dlkm")) {
                 val pDat = entryNamed(entries, p) ?: continue
                 val pList = entries.firstOrNull { it.name == listName.replace("system.transfer.list", "$p.transfer.list") }
                 runCatching {
@@ -407,7 +421,7 @@ class Importer(
                     if (whole) {
                         log("${pDat.name.substringAfterLast('/')}: a whole file system")
                         FileChannel.open(praw.toPath(), StandardOpenOption.READ).use { c ->
-                            importImage(ChannelSource(c), if (p == "vendor" || p == "odm") p else "system/$p")
+                            importImage(ChannelSource(c), mountPoint(p))
                         }
                     } else {
                         if (pList == null) { log("$p: transfer.list missing, skipped"); praw.delete(); return@runCatching }
@@ -417,7 +431,7 @@ class Importer(
                         }
                         praw.delete()
                         FileChannel.open(pimg.toPath(), StandardOpenOption.READ).use { c ->
-                            importImage(ChannelSource(c), if (p == "vendor" || p == "odm") p else "system/$p")
+                            importImage(ChannelSource(c), mountPoint(p))
                         }
                         pimg.delete()
                     }
@@ -435,7 +449,7 @@ class Importer(
     /** 7z: entries are read in order (solid archives cannot seek); interesting ones are unpacked like their zip twins */
     private fun importSevenZ(ch: FileChannel, name: String, depth: Int) {
         SevenZFile.builder().setSeekableByteChannel(ch).get().use { z ->
-            val nested = ArrayList<Pair<File, String>>()
+            val nested = ArrayList<Triple<File, String, String?>>()
             // (a block OTA keeps its data and its transfer.list as separate entries: both have to be in the same
             // directory for the reader to pair them, so everything that is not a whole image goes to one place)
             while (true) {
@@ -448,22 +462,23 @@ class Importer(
                 when {
                     n.contains("__MACOSX/") || base.startsWith("._") -> {}
                     n.startsWith("system/") -> { writeFile(n, stream, null); gotSystem = true }
-                    base.equals("boot.img", true) -> takeBoot(stream.readBytes())
+                    base.equals("boot.img", true) || base.equals("init_boot.img", true) -> takeBoot(stream.readBytes())
                     base.equals("recovery.img", true) && e.size < 512_000_000 -> recovery = stream.readBytes()
-                    base.matches(SYSTEM_IMAGE) -> nested.add(spill(stream, base) to "system")
+                    base.matches(SYSTEM_IMAGE) -> nested.add(Triple(spill(stream, base), base, "system"))
+                    mountOf(base) != null -> nested.add(Triple(spill(stream, base), base, mountOf(base)))
                     base.matches(Regex("(?i)(system|kernel|boot)(\\.[a-z0-9_-]+)*\\.sin")) -> importSin(stream, base)
                     base.matches(Regex("(?i).*\\.(zip|7z|rar|tar|tar\\.md5|md5|tgz|tar\\.gz|pac|ftf|kdz|dz|new\\.dat|transfer\\.list)")) && e.size > 20_000_000 &&
                         !base.startsWith("MODEM") && !base.startsWith("CP_") && !base.contains("CSC") ->
-                        nested.add(spill(stream, base) to "archive")
+                        nested.add(Triple(spill(stream, base), base, null))
                 }
                 onProgress("Extracting: $base", 0.5f)
             }
-            for ((f, kind) in nested) {
+            for ((f, nm, mount) in nested) {
                 try {
                     FileChannel.open(f.toPath(), StandardOpenOption.READ).use { c ->
                         val src = ChannelSource(c)
-                        if (kind == "system") importImage(src, "system")
-                        else handle(src, c, f.name, depth + 1)
+                        if (mount == null) handle(src, c, nm, depth + 1)
+                        else importImage(if (SparseSource.probe(src)) SparseSource(listOf(src)) else src, mount)
                     }
                 } finally { f.delete() }
             }
@@ -471,7 +486,7 @@ class Importer(
         }
     }
 
-    private fun withEntrySource(zip: ZipFile, e: ZipArchiveEntry, block: (RandomSource) -> Unit) {
+    private fun withEntrySource(zip: ZipFile, e: ZipArchiveEntry, mount: String?, block: (RandomSource) -> Unit) {
         // несжатую запись читаем прямо из архива по смещению, сжатую — через временный файл
         val ch = zipChannel
         if (e.method == ZipArchiveEntry.STORED && ch != null) {
@@ -479,7 +494,7 @@ class Importer(
             if (e.dataOffset > 0) { block(ChannelSource(ch, e.dataOffset, e.size)); return }
         }
         val t = spillEntry(zip, e)
-        deferred?.let { d -> d.add(t to e.name); return }
+        deferred?.let { d -> d.add(Triple(t, e.name, mount)); return }
         // (kept until the whole package is done: an EROFS may continue into the image of another partition)
         partitionFiles.add(t)
         FileChannel.open(t.toPath(), StandardOpenOption.READ).use { c -> block(ChannelSource(c)) }
@@ -488,18 +503,23 @@ class Importer(
     /** a nested zip: its images are copied out first, the zip deleted, then the images unpacked */
     private fun handleNestedZip(t: File, base: String, depth: Int) {
         val outer = deferred
-        val mine = ArrayList<Pair<File, String>>()
+        val mine = ArrayList<Triple<File, String, String?>>()
         deferred = mine
         try {
             FileChannel.open(t.toPath(), StandardOpenOption.READ).use { c -> handle(ChannelSource(c), c, base, depth + 1) }
         } finally { deferred = outer; t.delete() }
         try {
-            for ((f, entry) in mine) {
-                val part = if (entry.substringAfterLast('/').lowercase().startsWith("vendor")) "vendor" else "system"
+            // (an EROFS may continue into another image of the same package: they all stay until the last is read)
+            mine.forEach { partitionFiles.add(it.first) }
+            for ((f, entry, mount) in mine) {
                 FileChannel.open(f.toPath(), StandardOpenOption.READ).use { c ->
                     val src = ChannelSource(c)
-                    val img = if (SparseSource.probe(src)) SparseSource(listOf(src)) else src
-                    if (part == "vendor") runCatching { importImage(img, part) } else importImage(img, part)
+                    if (mount == null) handle(src, c, entry.substringAfterLast('/'), depth + 1)
+                    else {
+                        val img = if (SparseSource.probe(src)) SparseSource(listOf(src)) else src
+                        if (mount == "system") importImage(img, mount)
+                        else runCatching { importImage(img, mount) }.onFailure { err -> log("$entry: ${err.message}") }
+                    }
                 }
                 f.delete()
             }
@@ -540,8 +560,7 @@ class Importer(
                 }
                 // other partitions as separate images (Samsung CSC: prism, optics; pre-super AP: vendor, product, odm)
                 base.matches(PART_IMAGE) && e.isFile && e.size > 4096 -> {
-                    val p = base.lowercase().substringBefore('.')
-                    val mount = when (p) { "product", "system_ext" -> "system/$p"; else -> p }
+                    val mount = mountPoint(base.lowercase().substringBefore('.'))
                     runCatching {
                         val t = spill(maybeLz4(tar, base), base)
                         try { FileChannel.open(t.toPath(), StandardOpenOption.READ).use { c -> importImage(ChannelSource(c), mount) } } finally { t.delete() }
@@ -610,8 +629,8 @@ class Importer(
                 log("super.img: ${parts.keys.joinToString()}")
                 fun pick(n: String) = parts[n]?.takeIf { it.isNotEmpty() } ?: parts["${n}_a"]?.takeIf { it.isNotEmpty() }
                 importImage(ExtentSource(src, pick("system") ?: throw IOException("super.img without a system partition")), "system")
-                for (p in listOf("vendor", "product", "system_ext", "odm")) pick(p)?.let { e ->
-                    runCatching { importImage(ExtentSource(src, e), if (p == "vendor" || p == "odm") p else "system/$p") }
+                for (p in listOf("vendor", "product", "system_ext", "odm", "system_dlkm", "vendor_dlkm", "odm_dlkm")) pick(p)?.let { e ->
+                    runCatching { importImage(ExtentSource(src, e), mountPoint(p)) }
                         .onFailure { log("super.img: $p skipped: ${it.message}") }
                 }
                 for (p in parts.keys.map { it.removeSuffix("_a") }.filter { it.matches(SKIN_PARTITION) }.distinct()) pick(p)?.let { e ->
@@ -779,7 +798,7 @@ class Importer(
             }
         for ((part, mount) in listOf("system" to "system") +
             skin.map { it to it } +
-            listOf("vendor" to "vendor", "odm" to "odm", "product" to "system/product", "system_ext" to "system/system_ext")) {
+            listOf("vendor", "odm", "product", "system_ext", "system_dlkm", "vendor_dlkm", "odm_dlkm").map { it to mountPoint(it) }) {
             val img = File(tmp, "${System.nanoTime()}-$part.img")
             try {
                 val ok = PayloadReader.extractPartition(src, part, img) { p -> onProgress("Extracting $part from payload.bin", p) }
@@ -984,11 +1003,30 @@ class Importer(
         /** rootfs directories that FirmwareExport writes back, including partitions moved out of /system */
         private val ROOT_TREE = Regex("^(system|data|dev|sbin|vendor|etc|product|system_ext|odm|oem|apex|mi_ext|my_[a-z]+|vgc|prism|optics)(/.*)?$")
         /** partition images other than system inside a tar (taken after system, which SYSTEM_IMAGE catches first) */
-        private val PART_IMAGE = Regex("(?i)(vendor|product|odm|prism|optics)\\.img(\\.ext4)?(\\.lz4)?")
-        /** system partition images by name (ext4/sparse, Samsung RFS, YAFFS2 dumps, super.img of 10+, erofs) */
-        private val SYSTEM_IMAGE = Regex("(?i)system(_[a-z0-9]+)?(\\.ext4|\\.erofs)?\\.img(\\.ext4)?|" +
+        private val PART_IMAGE = Regex("(?i)(vendor|product|odm|system_ext|system_dlkm|vendor_dlkm|odm_dlkm|prism|optics)\\.img(\\.ext4)?(\\.lz4)?")
+        /**
+         * system partition images by name (ext4/sparse, Samsung RFS, YAFFS2 dumps, super.img of 10+, erofs).
+         * system_ext, system_dlkm and system_other are partitions of their own, not slices of system: without the
+         * exclusion below "system_ext.img" was taken for the system partition and its files landed in /system.
+         */
+        private val SYSTEM_IMAGE = Regex("(?i)system(?!_(ext|dlkm|other|vendor|product|odm|boot))(_[a-z0-9]+)?(\\.ext4|\\.erofs)?\\.img(\\.ext4)?|" +
             "system_image\\.img|system\\.raw\\.img|factoryfs\\.(img|rfs)|" +
             "system\\.(rfs|yaffs2?|ext4|erofs)|super(\\.raw)?\\.img|system_[ab]\\.img")
+
+        /** where a partition is unpacked: product and system_ext go under system, the rest under their own name */
+        private fun mountPoint(p: String) = if (p == "product" || p == "system_ext") "system/$p" else p
+
+        /**
+         * The mount point of an entry that is a partition image of its own ("system_ext.img", "product.img",
+         * "vendor_dlkm.img"...), or null when it is not one. system_other is the copy of system for the inactive
+         * slot and is never imported.
+         */
+        private fun mountOf(base: String): String? {
+            val m = Regex("(?i)(system|system_ext|system_dlkm|system_other|vendor|vendor_dlkm|product|odm|odm_dlkm|mi_ext|my_[a-z]+|vgc|prism|optics)(\\.sparse)?\\.img(\\.ext4)?")
+                .matchEntire(base) ?: return null
+            val p = m.groupValues[1].lowercase()
+            return if (p == "system_other") null else mountPoint(p)
+        }
         /** partitions a vendor's skin adds beside the AOSP ones, mounted at the root under their own name: Xiaomi
          *  mi_ext (HyperOS apps and ro.mi.os.*), OPPO/realme/OnePlus my_*, vivo vgc */
         private val SKIN_PARTITION = Regex("mi_ext|my_[a-z]+|vgc|prism|optics")
