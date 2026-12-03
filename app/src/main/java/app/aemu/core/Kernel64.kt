@@ -211,6 +211,12 @@ enum class Kernel64(
      *  registers makes a client's getService() retry without end — HardwarePropertiesManagerService's init among
      *  them). */
     val manifestFragmentsParked: List<String> = emptyList(),
+    /** Vendor programs that init starts but that serve hardware this guest has none of. Their names do not match
+     *  halWanted's android.hardware.*@x.y pattern, so they are started unconditionally; listing them here keeps
+     *  them out of the boot plan (10: the Soli radar link service, the Qi charger, the TEE connector and the
+     *  trusted-UI channel, Pixel's stats collector and the Qualcomm C2 store; the software C2 of the apex, the
+     *  OMX codecs and mediaserver stay). */
+    val vendorServicesOff: Set<String> = emptySet(),
     /** The firmware's generator of the linker configuration (11+) is run as on a Treble device, whatever
      *  ro.treble.enabled says to the rest of the system. */
     val trebleLinkerConfig: Boolean = false,
@@ -339,6 +345,10 @@ enum class Kernel64(
             "android.hardware.biometrics.fingerprint", "android.hardware.ir", "android.hardware.secure_element",
             "android.hardware.nfc", "android.hardware.cas", "android.hardware.input.classifier",
             "android.hardware.health.storage", "android.hardware.atrace", "vendor.google.wifi_ext"),
+        // (vendor-named programs, so halWanted keeps them: none drives anything this guest has. The camera provider
+        // is deliberately left alone - it is the only source of camera frames)
+        vendorServicesOff = setOf("rlsservice", "wireless_charger", "qteeconnector-hal-1-0", "tui_comm-1-0",
+            "vendor.pixelstats_vendor", "vendor-qti-media-c2-hal-1-0"),
         // (a GSI of 10 has no health service, and system_server's BatteryService waits for one: the goldfish one of 11,
         // n64-29-gsi, with its HIDL libraries of its own)
         ownLibDirs = mapOf("vendor#bin#hw#android.hardware.health@2.0-service.goldfish" to "vendor/lib64/aemu-health"),

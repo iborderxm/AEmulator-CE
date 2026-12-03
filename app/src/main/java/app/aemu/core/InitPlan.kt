@@ -224,18 +224,25 @@ object InitPlan {
         // modern firmware: most vendor extras start in parallel, no need to sleep 200ms between each
         val extraDelay = if (api >= 30) 50L else if (api >= 26) 100L else 200L
         val halDelay = if (api >= 30) 30L else if (api >= 26) 50L else 100L
+        // programs whose names halWanted cannot classify (vendor.qti.*, rlsservice…) would always start; a device's
+        // list in Kernel64 keeps the ones that serve no hardware of this guest out of the plan
+        val off = Kernel64.forApi(api).vendorServicesOff
         val extras = rc.services.values.filter { sv ->
             val bin = sv.argv.first()
             val base = bin.substringAfterLast('/')
             // init starts class charger only in the offline charging mode; the emulator always boots the system
             sv.cls != "charger" &&
-            !sv.disabled && (!sv.oneshot || bin.substringBeforeLast('/').endsWith("/bin/hw")) && sv.name !in known && sv.name !in SKIP && base !in SKIP_BIN &&
+            !sv.disabled && (!sv.oneshot || bin.substringBeforeLast('/').endsWith("/bin/hw")) && sv.name !in known && sv.name !in SKIP && sv.name !in off && base !in SKIP_BIN &&
                 (base == "sensorhubservice" || SKIP_BIN.none { base == it || ((it.endsWith("_") || it.length >= 5) && base.startsWith(it)) }) && !base.endsWith(".sh") &&
                 (bin.startsWith("/system/bin/") || bin.startsWith("/system/xbin/") || bin.startsWith("/vendor/bin/") || bin.startsWith("/apex/")) &&
                 File(root, bin.removePrefix("/")).isFile
         }.map { sv -> GuestService(sv.name, sv.argv, sv.sockets.toMap(), delayMs = extraDelay, optional = true,
             uid = if (sv.name == "cameraserver") 1047 else 0, gid = if (sv.name == "cameraserver") 1047 else 0,
             onDemand = api >= 26 && sv.cls == "default") }
+        if (off.isNotEmpty()) {
+            val present = rc.services.values.map { it.name }.filter { it in off }
+            if (present.isNotEmpty()) log?.invoke("vendor services off: " + present.joinToString(", "))
+        }
         // Treble (8.0+): the HALs are programs of their own (/vendor/bin/hw), and surfaceflinger, keystore and
         // system_server wait for the ones the vendor manifest lists: they go up right after the service managers.
         val decls = halDecls(root)
