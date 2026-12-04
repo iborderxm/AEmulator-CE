@@ -236,8 +236,8 @@ static long ashmem_ioctl(int fd, u32 cmd, u64 arg) {
     case 2: if (arg) *(char *)arg = 0; return 0;                    // GET_NAME
     case 3: return S2(NR_ftruncate, fd, arg);                       // SET_SIZE
     case 4: { struct kstat st; long r = S2(NR_fstat, fd, &st); return r < 0 ? r : st.st_size; } // GET_SIZE
-    case 5: return 0;                                               // SET_PROT_MASK
-    case 6: return 7;                                               // GET_PROT_MASK
+    case 5: if (!(arg & 2)) S3(25 /*fcntl*/, fd, 1033 /*F_ADD_SEALS*/, 0x10 /*F_SEAL_FUTURE_WRITE*/); return 0; // SET_PROT_MASK
+    case 6: { long s = S3(25 /*fcntl*/, fd, 1034 /*F_GET_SEALS*/, 0); return s > 0 && (s & 0x10) ? 5 : 7; }       // GET_PROT_MASK
     case 7: return 0;                                               // PIN
     case 8: return 0;                                               // UNPIN
     case 9: return 0;                                               // GET_PIN_STATUS
@@ -623,7 +623,7 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
         if (P(1)) {
             if (P(1)[0] == '/' && P(1)[1] == 'd') {
                 if (seq(P(1), "/dev/ashmem")) {
-                    return S2(NR_memfd_create, "aemu-ashmem", (a[2] & 02000000) ? 1 : 0);
+                    return S2(NR_memfd_create, "aemu-ashmem", ((a[2] & 02000000) ? 1 : 0) | 2 /*MFD_ALLOW_SEALING*/);
                 }
                 if (seq(P(1), "/dev/binder") || seq(P(1), "/dev/hwbinder") || seq(P(1), "/dev/vndbinder")) return binder_open(a[2], P(1));
                 if (pre(P(1), "/dev/input/event")) return input_open(a[2]);

@@ -17,6 +17,13 @@ object Sdcard {
         "storage/sdcard0", "storage/sdcard", "mnt/shell/emulated/0", "mnt/emmc", "storage/extSdCard",
     )
 
+    /**
+     * The guest path every engine's runner redirects to the shared folder. [GuestImage.sdcardPath] may name the
+     * raw vold volume instead (a 7.1 firmware reports /storage/sdcard, which the runner does not redirect), so
+     * guest commands that address a file on the card (pm install, the media scanner) use this path.
+     */
+    const val GUEST_PATH = "/mnt/sdcard"
+
     fun setup(ctx: Context, paths: VmPaths, img: GuestImage, log: (String) -> Unit): File? {
         val d = choose(ctx, paths, img, log) ?: return null
         LAYOUT.forEach { File(d, it).mkdirs() }

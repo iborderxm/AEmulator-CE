@@ -428,9 +428,9 @@ class VmActivity : ComponentActivity() {
                 hostDir.mkdirs()
                 java.io.File(hostDir, name).outputStream().use { b.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
             }.isSuccess
-            toast(if (ok) getString(R.string.m_screenshot_saved, vm.img.sdcardPath.trimEnd('/') + "/Pictures/$name") else getString(R.string.m_failed))
+            toast(if (ok) getString(R.string.m_screenshot_saved, app.aemu.core.Sdcard.GUEST_PATH + "/Pictures/$name") else getString(R.string.m_failed))
             // the guest's media scanner picks the file up for its gallery
-            if (ok) guestAsync("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://${vm.img.sdcardPath.trimEnd('/')}/Pictures/$name")
+            if (ok) guestAsync("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://${app.aemu.core.Sdcard.GUEST_PATH}/Pictures/$name")
         }
         guest.snapshot()?.let { save(it); return }
         if (surfaceView.width <= 0 || surfaceView.height <= 0) { toast(getString(R.string.m_failed)); return }
@@ -489,8 +489,8 @@ class VmActivity : ComponentActivity() {
             vm.audio.audioCaptureHook = null
             thread {
                 r.stop()
-                toast(getString(R.string.m_screenshot_saved, vm.img.sdcardPath.trimEnd('/') + "/Movies/" + r.file.name))
-                guestAsync("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://${vm.img.sdcardPath.trimEnd('/')}/Movies/${r.file.name}")
+                toast(getString(R.string.m_screenshot_saved, app.aemu.core.Sdcard.GUEST_PATH + "/Movies/" + r.file.name))
+                guestAsync("am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://${app.aemu.core.Sdcard.GUEST_PATH}/Movies/${r.file.name}")
             }
             return
         }
@@ -514,7 +514,7 @@ class VmActivity : ComponentActivity() {
                 contentResolver.openInputStream(uri)!!.use { i -> java.io.File(dir, "aemu-install.apk").outputStream().use { o -> i.copyTo(o) } }
             }.isSuccess
             if (!ok) { toast(getString(R.string.m_failed)); return@thread }
-            val out = runCatching { vm.guestShell("pm install -r " + vm.img.sdcardPath.trimEnd('/') + "/aemu-install.apk", 300_000) }.getOrElse { it.toString() }
+            val out = runCatching { vm.guestShell("pm install -r " + app.aemu.core.Sdcard.GUEST_PATH + "/aemu-install.apk", 300_000) }.getOrElse { it.toString() }
             runCatching { app.aemu.core.TreeFixer(this@VmActivity, vm.paths, vm.img, vm::log).seedOwners() }
             toast(out.trim().lines().lastOrNull { it.isNotBlank() }?.take(200) ?: getString(R.string.m_failed))
         }

@@ -42,6 +42,18 @@ static void *const *default_tbl(void);
 #define TBL() (__builtin_expect(t_tbl != 0, 1) ? t_tbl : default_tbl())
 #define TS() (t_ts)
 
+/* A process may fork after EGL is up (browsers fork a renderer, the app toolkit may fork
+ * helpers). The child must not inherit the parent's host connection or SwiftShader display
+ * state: the host sees the parent's pid on the inherited socket, and SwiftShader's display
+ * keeps the parent's initialized state (the framework reuses the handle and short-circuits
+ * eglInitialize). g_forked is set by the atfork handler right after fork(); fork_check(),
+ * run on every EGL/GL entry, does the heavier, lock-safe reset. */
+static pid_t g_pid;
+static volatile int g_forked;
+static pthread_once_t g_fork_once = PTHREAD_ONCE_INIT;
+static void fork_install(void);
+static void fork_check(void);
+
 /* ---- what the driver remembers of a bridged context's GL state ---- */
 struct attr {
     int on, size, type, norm, integer, stride, div; unsigned buf; const void *ptr;
@@ -881,8 +893,28 @@ static void ss_load(void) {
     }
     pthread_mutex_unlock(&g_lock);
 }
-static void *const *default_tbl(void) { if (!SS.up) ss_load(); return SS.t2; }
-static void *sse(const char *name) { if (!SS.up) ss_load(); return SS.egl ? dlsym(SS.egl, name) : 0; }
+/* Called on every EGL/GL entry. If this process forked, drop the inherited host connection
+ * (so the next ts_get opens one the host attributes to this pid) and reset SwiftShader's
+ * default display: the framework keeps the parent's EGLDisplay and never re-runs the
+ * driver's eglInitialize after a fork, so terminate + re-initialize here through the raw
+ * SwiftShader symbols. Cheap in the common case: a flag check plus one getpid(). */
+static void fork_check(void) {
+    pthread_once(&g_fork_once, fork_install);
+    pid_t p = getpid();
+    if (!g_forked && p == g_pid) return;
+    g_forked = 0;
+    g_pid = p;
+    if (t_ts) { if (t_ts->fd >= 0) close(t_ts->fd); free(t_ts->buf); free(t_ts); t_ts = 0; }
+    t_tbl = 0;
+    if (SS.egl) {
+        void *(*gd)(void *) = (void *(*)(void *))dlsym(SS.egl, "eglGetDisplay");
+        int (*term)(void *) = (int (*)(void *))dlsym(SS.egl, "eglTerminate");
+        int (*init)(void *, int *, int *) = (int (*)(void *, int *, int *))dlsym(SS.egl, "eglInitialize");
+        if (gd && term) { void *d = gd(0); if (d) { term(d); if (init) init(d, 0, 0); } }
+    }
+}
+static void *const *default_tbl(void) { fork_check(); if (!SS.up) ss_load(); return SS.t2; }
+static void *sse(const char *name) { fork_check(); if (!SS.up) ss_load(); return SS.egl ? dlsym(SS.egl, name) : 0; }
 
 /* ---- EGL ---- */
 typedef void *EGLDisplay, *EGLConfig, *EGLSurface, *EGLContext, *EGLImageKHR, *EGLSyncKHR, *EGLClientBuffer;
@@ -899,7 +931,7 @@ typedef unsigned int EGLBoolean, EGLenum;
 static __thread EGLint t_err;
 
 #define FWD(ret, name, params, args) \
-    EXPORT ret name params { static ret (*f) params; if (!f) f = sse(#name); return f ? f args : (ret)0; }
+    EXPORT ret name params { static ret (*f) params; if (!f) f = sse(#name); fork_check(); return f ? f args : (ret)0; }
 #define SSF(ret, name, params) static ret (*name) params; if (!name) name = sse("egl" #name)
 
 FWD(EGLDisplay, eglGetDisplay, (void *native), (native))
@@ -911,6 +943,7 @@ FWD(EGLBoolean, eglGetConfigAttrib, (EGLDisplay d, EGLConfig c, EGLint a, EGLint
 /* The extensions get EGL_EXT_create_context_robustness: contexts on the phone's GPU lose themselves on a reset (host.c,
  * g_robust), and ANGLE (Chromium's WebView from 9x on) turns WebGL on only for a context it asked that of. */
 EXPORT const char *eglQueryString(EGLDisplay d, EGLint name) {
+    fork_check();
     static const char *(*f)(EGLDisplay, EGLint);
     static char *ext;
     if (!f) f = sse("eglQueryString");
@@ -997,6 +1030,7 @@ static void ts_free(void *p) {
 }
 static void key_make(void) { pthread_key_create(&g_key, ts_free); }
 static struct ts *ts_get(void) {
+    fork_check();
     if (t_ts) return t_ts;
     struct ts *T = calloc(1, sizeof(*T));
     if (!T) return 0;
@@ -1034,6 +1068,7 @@ static void copy_attribs(struct esurf *s, const EGLint *a) {
     s->attribs[n] = EGL_NONE;
 }
 EXPORT EGLSurface eglCreateWindowSurface(EGLDisplay d, EGLConfig c, void *win, const EGLint *attribs) {
+    fork_check();
     struct esurf *s = calloc(1, sizeof(*s));
     if (!s || !win) { free(s); t_err = EGL_BAD_ALLOC; return 0; }
     s->kind = S_WINDOW; s->dpy = d; s->cfg = c; s->win = win;
@@ -1127,6 +1162,7 @@ EXPORT EGLBoolean eglCopyBuffers(EGLDisplay d, EGLSurface s, void *target) { (vo
 
 /* ---- contexts ---- */
 EXPORT EGLContext eglCreateContext(EGLDisplay d, EGLConfig cfg, EGLContext share, const EGLint *attribs) {
+    fork_check();
     struct ectx *sh = share, *c = calloc(1, sizeof(*c));
     if (!c) { t_err = EGL_BAD_ALLOC; return 0; }
     c->version = attr_of(attribs, 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */, 1);
@@ -1218,6 +1254,7 @@ static void bridge_release(void) {
     if (--c->current == 0x10000) ctx_free(c);
 }
 EXPORT EGLBoolean eglMakeCurrent(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext context) {
+    fork_check();
     struct ectx *c = context;
     struct esurf *sd = draw, *sr = read;
     if (!c) {
@@ -1295,6 +1332,22 @@ EXPORT EGLBoolean eglWaitGL(void) {
     return WaitGL ? WaitGL() : 1;
 }
 EXPORT EGLBoolean eglWaitClient(void) { return eglWaitGL(); }
+
+/* ---- fork handling (registered lazily; the reset itself is in fork_check above) ---- */
+static void atfork_child(void) {
+    /* Runs in the child immediately after fork(2). Other threads' locks may be held, so this
+     * must not take any: it only clears this thread's inherited TLS and asks fork_check() to
+     * finish the reset (host reconnect + SwiftShader display re-init) on the next entry. */
+    if (t_ts) { if (t_ts->fd >= 0) close(t_ts->fd); free(t_ts->buf); free(t_ts); t_ts = 0; }
+    t_tbl = 0;
+    t_ss_ctx = 0; t_ss_draw = 0; t_ss_read = 0;
+    t_err = 0;
+    g_forked = 1;
+}
+static void fork_install(void) {
+    g_pid = getpid();
+    pthread_atfork(0, 0, atfork_child);
+}
 
 /* The frame of a bridged context: the host reads it back, bottom row first, and it is copied into the window's
  * buffer the other way up. */
