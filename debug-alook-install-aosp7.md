@@ -122,9 +122,12 @@ This buggy implementation existed in **7 variants**: 21, 22, 24, 25, 26, 27, 28.
 correct memfd-seal implementation (`F_ADD_SEALS`/`F_GET_SEALS` with `F_SEAL_FUTURE_WRITE`, creating the memfd with
 `MFD_ALLOW_SEALING`). The seal lives on the memfd inode (kernel state), so it survives browser→renderer fd transfer
 across processes — a per-process in-memory table would not.
+(注：以上变体编号指本次调试时的引擎集合。2026-12-04 的 Android 7.0-only 清理（`OLD_VERSION_DEL.md`）已删除
+n64-21/22/23 引擎资产，当前仓库中实际存在且曾带此缺陷的实现只剩 n64-24–28，正确的 memfd-seal 实现在 n64-29–37。)
 
 ### Fix
-Ported the seal-based implementation (variant 23+) to the 7 buggy variants:
+Ported the seal-based implementation (variants 29+，即已有的正确实现) to the buggy variants ——当时为 21、22、24–28
+共 7 个（23 本就正确；清理后仅 24–28 随包分发）：
 - `openat("/dev/ashmem")` → `memfd_create("aemu-ashmem", flags | MFD_ALLOW_SEALING)`.
 - `SET_PROT_MASK` without `PROT_WRITE` → `fcntl(fd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE)`.
 - `GET_PROT_MASK` → `fcntl(fd, F_GET_SEALS)`; return `5` (no `PROT_WRITE`) if sealed, else `7`.
@@ -133,7 +136,8 @@ Guest probe after the fix: `GET_PROT_MASK` returns `5` after `SET_PROT_MASK(PROT
 exactly what Chromium's check expects.
 
 ### Verification (image `tbjquz`, API 25)
-Rebuilt `libaemu64_25.so` (and all 16 variants), `assembleStandardDebug`, reinstalled, booted. Alook 9.0 launches and
+Rebuilt `libaemu64_25.so` (and all 16 variants then in the repo — 清理前含 21/22/23；现在的基础变体集为
+24–37 共 13 个，无 32，由 `Kernel64.forApi(32)` 映射到 31), `assembleStandardDebug`, reinstalled, booted. Alook 9.0 launches and
 XWalk initializes cleanly (`JNI_OnLoad RegisterMainDexNatives Success`, `CreateUserPrefServiceIfNecessary`,
 `PopulateWebPreferences`). `run/zygote.log` has **zero** new `platform_shared_memory_region` / `fatal signal 6`
 entries. A screenshot confirms the home page fully paints (search bar, six colored quick-link icons, bottom nav bar) —
@@ -142,6 +146,33 @@ previously the RenderThread aborted at startup.
 Also cleaned up: the diagnostic `LOG` lines added to `native/glbridge/guest.c` for the (disproven) EGL hypothesis
 (`fork_check+`, `fork_install`, `fork to pid`) were removed; the fork-detection and `pthread_atfork` reset machinery
 was kept as defense-in-depth. `libGLES_aemu.so` was rebuilt for all 15 egl tags.
+
+### Follow-up (2026-12-04): aosp9 (API 28) still crashed — `st_dev` was the missing piece
+
+API 25 / 27 images worked, but the same Alook 9.0 APK aborted on image `q9c9rx` (API 28) with the identical
+`platform_shared_memory_region_android.cc(190)/(54)` ashmem mask CHECK. The seal-based runner code was already
+identical in 25 and 28, so the difference is Chromium's own `ashmem_device_is_supported()` (disassembled from
+Alook's `lib/arm64-v8a/libxwalkcore.so`, function at `0x221a178`):
+
+- SDK < 28 → returns "supported" unconditionally → `ashmem_get_prot_region()` uses
+  `ioctl(fd, ASHMEM_GET_PROT_MASK=0x7706)`, which the runner emulates via `F_GET_SEALS` → returns 5 → check passes.
+- SDK >= 28 → calls `stat("/dev/ashmem")` and `fstat(fd)`; requires `S_IFCHR` **and non-zero `st_dev` equal for
+  both** (Chromium compares `st_dev`). Otherwise it returns "unsupported" and `ashmem_get_prot_region()` falls
+  back to an `mmap(NULL, pagesize, PROT_READ|PROT_WRITE, MAP_PRIVATE, fd, 0)` probe: failure ⇒ `PROT_READ`,
+  success ⇒ `PROT_READ|PROT_WRITE`. Our `/dev/ashmem` regions are memfds, where a writable MAP_PRIVATE mapping
+  always succeeds ⇒ region judged writable ⇒ "not read-only but it should be" ⇒ CHECK abort.
+  (Probe evidence: with `st_dev=0`, guest issued **zero** `0x7706` ioctls and **zero** seal fcntls; the fallback
+  mmap probe never returned "read-only".)
+
+The runner already faked `stat("/dev/ashmem")` and `fstat(ashmem fd)` as `S_IFCHR|0666`, but left `st_dev = 0`.
+Variants 29–37 already carried the correct fix (`st->st_dev = 6` on both fakes, comment "Chromium compares
+st_dev"); **variant 28 was the only SDK>=28 build that missed it** — exactly the SDK boundary where the check
+switches. Fix: port the same two `st_dev = 6` lines to `native/guest64/28/run64.c` and rebuild only
+`libaemu64_28.so` (the 29+ tag set needs no change; 24–27 are unaffected because SDK < 28 takes the ioctl path).
+
+Verification (image `q9c9rx`, API 28): after the fix the guest issues `0x7706` GET_PROT_MASK ioctls again,
+`run/zygote.log` has zero `FATAL` / `fatal signal` entries, and a screenshot shows Baidu's home page fully
+painted in Alook. Temporary ioctl/fcntl/mmap probes used for diagnosis were removed before the final build.
 
 ### Remaining (unrelated to this crash)
 `org.chromium.webview_shell` no longer crashes (its ashmem FATAL is gone too), but its page content is still white.

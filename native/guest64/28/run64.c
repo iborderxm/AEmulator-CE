@@ -766,7 +766,7 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
                 struct kstat *st = (struct kstat *)a[2];
                 memset(st, 0, sizeof *st);
                 st->st_mode = 0020666; // S_IFCHR | 0666
-                st->st_rdev = 0x102;
+                st->st_rdev = 0x102; st->st_dev = 6; // one device for the node and every region: Chromium compares st_dev
                 st->st_nlink = 1;
                 return 0;
             }
@@ -817,7 +817,7 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
             struct kstat *st = (struct kstat *)a[1];
             if ((st->st_mode & 0170000) == 0100000 && !st->st_nlink && is_ashmem_fd((int)a[0])) {
                 st->st_mode = 0020666; // S_IFCHR | 0666: libcutils checks that a region is the ashmem device
-                st->st_rdev = 0x102;
+                st->st_rdev = 0x102; st->st_dev = 6; // one device for the node and every region: Chromium compares st_dev
                 st->st_nlink = 1;
             }
             // the log as a pipe (and its copies, which qemu-arm keeps): zygote (8.0+) takes no pipes into a fork;
