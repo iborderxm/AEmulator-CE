@@ -17,14 +17,13 @@ import java.util.Collections
  * through the phone (qemu user mode), but apps check the active network first and refuse to go online.
  * The operator is taken from the firmware's own apns-conf.xml so the framework finds an APN for it.
  *
- * Response layouts follow the guest's RIL.java: RIL v6 parcels for 4.x, the string lists of 2.3.
+ * Response layouts follow the guest's RIL.java (RIL v6 parcels).
  * Extra trailing fields are harmless — Parcel reads past the end as zero/null.
  */
 class RilStub(
     private val paths: VmPaths,
     private val log: (String) -> Unit,
     private val imei: String = VmSettings.DEFAULT_IMEI,
-    private val api: Int = 19,
 ) {
     @Volatile var answered = 0L
         private set
@@ -114,7 +113,7 @@ class RilStub(
         }
         if (safeMode) { serveUnavailable(c); return }
         out = o
-        if (api >= 14) unsol(o, UNSOL_RIL_CONNECTED, ints(RIL_VERSION))
+        unsol(o, UNSOL_RIL_CONNECTED, ints(RIL_VERSION))
         unsol(o, UNSOL_RADIO_STATE_CHANGED, le(0))
         log("radio: telephony connected, operator ${operator.first}${operator.second}")
         val din = DataInputStream(c.inputStream)
@@ -190,8 +189,8 @@ class RilStub(
             RIL_REQUEST_VOICE_REGISTRATION_STATE -> 0 to strs("1", "0001", "00000001", "3")
             RIL_REQUEST_DATA_REGISTRATION_STATE -> 0 to strs("1", "0001", "00000001", "3", "0", "1")
             RIL_REQUEST_OPERATOR -> 0 to strs(OPERATOR_NAME, OPERATOR_NAME, mcc + mnc)
-            RIL_REQUEST_SETUP_DATA_CALL -> 0 to dataCall(single = true)
-            RIL_REQUEST_DATA_CALL_LIST -> 0 to dataCall(single = false)
+            RIL_REQUEST_SETUP_DATA_CALL -> 0 to dataCall()
+            RIL_REQUEST_DATA_CALL_LIST -> 0 to dataCall()
             RIL_REQUEST_GET_IMEI -> 0 to str(imei)
             RIL_REQUEST_GET_IMEISV -> 0 to str(IMEISV)
             RIL_REQUEST_BASEBAND_VERSION -> 0 to str(BASEBAND)
@@ -237,8 +236,7 @@ class RilStub(
 
     private fun afterPower(o: OutputStream, args: ByteBuffer) {
         val on = runCatching { args.position(12); args.getInt() != 0 }.getOrDefault(true)
-        // 4.0+ knows only OFF/UNAVAILABLE/ON(10); 2.3 has "SIM ready" (4) instead of ON
-        unsol(o, UNSOL_RADIO_STATE_CHANGED, le(if (!on) 0 else if (api >= 14) 10 else 4))
+        unsol(o, UNSOL_RADIO_STATE_CHANGED, le(if (!on) 0 else 10))
         if (on) {
             unsol(o, UNSOL_RESPONSE_SIM_STATUS_CHANGED, ByteArray(0))
             unsol(o, UNSOL_RESPONSE_VOICE_NETWORK_STATE_CHANGED, ByteArray(0))
@@ -253,7 +251,7 @@ class RilStub(
         b.write(le(0)); b.write(le(1)); b.write(le(0))         // not multiparty, mobile terminated, als
         b.write(le(1))                                         // voice
         b.write(le(0))                                         // no voice privacy
-        if (samsung && api >= 18) b.write(le(0))               // Samsung 4.3: CallDetails call type (voice)
+        if (samsung) b.write(le(0))                            // Samsung: CallDetails call type (voice)
         b.write(str(number)); b.write(le(0))                   // number, presentation allowed
         b.write(str(null)); b.write(le(2))                     // no name, presentation unknown
         b.write(le(0))                                         // no UUS info
@@ -264,9 +262,9 @@ class RilStub(
         val b = ByteArrayOutputStream()
         b.write(le(1)); b.write(le(0))                    // card present, universal PIN unknown
         b.write(le(0)); b.write(le(-1))                   // GSM/UMTS app 0, no CDMA app
-        if (api >= 16) b.write(le(-1))                    // no IMS app (field added in 4.1)
+        b.write(le(-1))                                   // no IMS app
         b.write(le(1))                                    // one application
-        b.write(le(if (api >= 14) 2 else 1))              // USIM (SIM on 2.3)
+        b.write(le(2))                                    // USIM
         b.write(le(5))                                    // APPSTATE_READY
         b.write(le(0))                                    // perso substate
         b.write(str(null)); b.write(str(null))            // aid, label
@@ -274,10 +272,7 @@ class RilStub(
         return b.toByteArray()
     }
 
-    private fun dataCall(single: Boolean): ByteArray {
-        if (api < 14) {   // 2.3: cid, interface, address
-            return if (single) strs("1", IFACE, "10.0.2.15") else (le(1) + le(1) + le(2) + str("IP") + str("10.0.2.15"))
-        }
+    private fun dataCall(): ByteArray {
         val b = ByteArrayOutputStream()
         b.write(le(RIL_VERSION)); b.write(le(1))
         b.write(le(0)); b.write(le(-1))                   // status OK, no retry
@@ -387,7 +382,6 @@ class VoldStub(
     sockName: String = "vold",
     /** остальные тома прошивки (съёмные карты, USB): сообщаем о них как о «нет носителя» */
     private val others: List<String> = emptyList(),
-    private val api: Int = 19,
 ) {
     @Volatile var state = MOUNTED
     private val label = mountPoint.substringAfterLast('/').ifEmpty { "sdcard" }
@@ -429,29 +423,25 @@ class VoldStub(
         val sub = args.getOrElse(1) { "" }
         var after: (() -> Unit)? = null
         val reply: List<String> = when {
-            // 6.0 vold: volumes are announced as events. One emulated volume over the shared folder; MountService
+            // Volumes are announced as events. One emulated volume over the shared folder; MountService
             // asks to mount it and gets its paths (/storage/emulated/<user>, kept in /data/media).
-            api >= 23 && head == "volume" && sub == "reset" -> {
+            head == "volume" && sub == "reset" -> {
                 after = { event("650 emulated 2 \"\" \"\"", "651 emulated 0") }
                 listOf("200 Command succeeded")
             }
-            api >= 23 && head == "volume" && sub == "mount" -> {
+            head == "volume" && sub == "mount" -> {
                 val id = args.getOrElse(2) { "emulated" }
                 after = { event("651 $id 1", "656 $id /data/media", "655 $id /storage/emulated", "651 $id 2") }
                 listOf("200 Command succeeded")
             }
-            api >= 23 && head == "volume" && sub == "unmount" -> {
+            head == "volume" && sub == "unmount" -> {
                 val id = args.getOrElse(2) { "emulated" }
                 after = { event("651 $id 5", "651 $id 0") }
                 listOf("200 Command succeeded")
             }
-            // с томами из storage_list (4.x) сообщаем только о них: основное хранилище там эмулируемое,
-            // а незнакомый путь MountService Samsung считает ошибкой и обрывает список
             head == "volume" && sub == "list" -> (if (others.isEmpty()) listOf("110 $label $mountPoint $state")
                 else others.mapIndexed { i, v -> "110 ${v.substringAfterLast('/')} $v ${if (i == 0 && v == mountPoint) state else 0}" }) +
                 "200 Volumes listed."
-            head == "volume" && sub == "mount" -> { state = MOUNTED; after = { announce(IDLE, MOUNTED) }; listOf("200 Volume mounted.") }
-            head == "volume" && sub == "unmount" -> { state = IDLE; after = { announce(MOUNTED, IDLE) }; listOf("200 Volume unmounted.") }
             head == "volume" && sub == "format" -> listOf("200 Volume formatted.")
             head == "share" && sub == "status" -> listOf("210 ${args.getOrElse(2) { "ums" }} unavailable")
             head == "share" || head == "unshare" -> listOf("200 Share operation succeeded.")
@@ -482,23 +472,6 @@ class VoldStub(
         for (c in list) runCatching { send(c.outputStream, msgs.toList()) }
     }
 
-    fun announce(from: Int, to: Int) {
-        if (api >= 23) return
-        val msg = "605 Volume $label $mountPoint state changed from $from (${name(from)}) to $to (${name(to)})"
-        val list = synchronized(clients) { ArrayList(clients) }
-        for (c in list) runCatching { send(c.outputStream, listOf(msg)) }
-    }
-
-    fun rescan() {
-        state = MOUNTED
-        announce(IDLE, MOUNTED)
-    }
-
-    private fun name(s: Int) = when (s) {
-        0 -> "No-Media"; 1 -> "Idle-Unmounted"; 2 -> "Pending"; 3 -> "Checking"; 4 -> "Mounted"
-        5 -> "Unmounting"; 6 -> "Formatting"; 7 -> "Shared-Unmounted"; else -> "Unknown"
-    }
-
     @Synchronized
     private fun send(out: OutputStream, msgs: List<String>) {
         val b = ByteArrayOutputStream()
@@ -508,7 +481,6 @@ class VoldStub(
     }
 
     companion object {
-        const val IDLE = 1
         const val MOUNTED = 4
     }
 }

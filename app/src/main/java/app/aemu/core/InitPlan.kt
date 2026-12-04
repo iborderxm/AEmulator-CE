@@ -308,14 +308,11 @@ object InitPlan {
             GuestService("surfaceflinger", listOf("/system/bin/surfaceflinger")) else null
         // (8.0+: in /system, with its service line in the ramdisk's init.rc a system-only image comes without)
         "healthd" -> listOf("/sbin/healthd", "/system/bin/healthd").firstOrNull { File(root, it.drop(1)).isFile }?.let { GuestService("healthd", listOf(it)) }
-        // up to 4.2 keystore serves its own control socket and exits at once without it (4.3+: binder)
-        "keystore" -> GuestService("keystore", listOf("/system/bin/keystore", "/data/misc/keystore"),
-            if (api <= 17) mapOf("keystore" to "0666") else emptyMap())
+        "keystore" -> GuestService("keystore", listOf("/system/bin/keystore", "/data/misc/keystore"))
         "installd" -> GuestService("installd", listOf("/system/bin/installd"), mapOf("installd" to "0600"))
-        "netd" -> GuestService("netd", listOf("/system/bin/netd"),
-            if (api >= 14) mapOf("netd" to "0660", "dnsproxyd" to "0660", "mdns" to "0660") else mapOf("netd" to "0660"))
+        "netd" -> GuestService("netd", listOf("/system/bin/netd"), mapOf("netd" to "0660", "dnsproxyd" to "0660", "mdns" to "0660"))
         "media", "mediaserver" -> GuestService("mediaserver", listOf("/system/bin/mediaserver"))
-        "drm", "drmserver" -> if (api >= 11) GuestService("drmserver", listOf("/system/bin/drmserver")) else null
+        "drm", "drmserver" -> GuestService("drmserver", listOf("/system/bin/drmserver"))
         "zygote" -> {
             val app = when {
                 File(root, "system/bin/app_process64").isFile -> "/system/bin/app_process64"

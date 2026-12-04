@@ -116,11 +116,10 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
     /** ADB over the LAN, switched on from the VM menu */
     val adb = AdbServer(this)
     val input = InputService(paths, ::log)
-    // 2.x пишет в /dev/eac через AudioHardwareGeneric на 44,1 кГц, HAL 4.x движка — на 48 кГц
-    val audio = AudioOut(paths, ::log, if (img.api < 14) 44100 else AudioOut.RATE,
+    val audio = AudioOut(paths, ::log, AudioOut.RATE,
         if (TreeFixer.isMtkAudio(paths.root)) "dev/aemu_pcm" else "dev/eac")
-    val ril = RilStub(paths, ::log, img.settings.imei.ifBlank { VmSettings.DEFAULT_IMEI }, img.api)
-    val vold = VoldStub(paths, img.sdcardPath, ::log, others = img.volumes, api = img.api)
+    val ril = RilStub(paths, ::log, img.settings.imei.ifBlank { VmSettings.DEFAULT_IMEI })
+    val vold = VoldStub(paths, img.sdcardPath, ::log, others = img.volumes)
     var onFrame: (() -> Unit)? = null
     val frames = FrameBell(paths, ::log) { onFrame?.invoke() }
     private val events = EventsSink(paths, ::log)
@@ -135,7 +134,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
     val camera = CameraFeed(ctx, paths, ::log)
     @Volatile private var lmk: GuestLmk? = null
     val net = NetProxy(ctx, paths, ::log)
-    private val dns = DnsProxy(paths, img.api, Kernel64.forApi(img.api).dnsLayoutProbe, ::log)
+    private val dns = DnsProxy(paths, ::log)
     val runner by lazy { GuestRunner(paths, img) }
 
     private val extraStubs = ArrayList<VoldStub>()
@@ -346,28 +345,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
          * system with no compositor at all: system_server then waits on "Waiting for sevice
          * SurfaceFlinger..." until it is killed.
          */
-        /*
-         * Android 1.x only: its standalone surfaceflinger is a 204-byte stub, so the compositor has to
-         * be the one system_init() creates inside system_server. Every other release on this engine
-         * starts surfaceflinger as its own init service and must keep the framework default.
-         */
-        if (img.api < 4) overrides["system_init.startsurfaceflinger"] = "1"
         overrides["ro.kernel.qemu.gles"] = if (s.gpu && s.hwui) "1" else "0"
-        /*
-         * ro.sf.hw makes SurfaceFlinger take the hardware GL path.
-         *
-         * SurfaceFlinger reads it to choose between the hardware EGL and the software one. On a build
-         * whose ro.sf.hw is 1 but where no GPU is available, eglGetDisplay yields nothing usable and
-         * the compositor reports
-         *
-         *   validate_display_surface:775 error 3008 (EGL_BAD_DISPLAY)
-         *
-         * then getDisplayInfo answers with a bare error code. system_server turns that into
-         * java.lang.IllegalArgumentException at android.view.Display.init and dies, which is what
-         * stopped Android 1.0 at Starting Connectivity Service while every binder call was working.
-         * Without a GPU the software path has to be selected explicitly.
-         */
-        if (!s.gpu && img.api < 4) overrides["ro.sf.hw"] = "0"
         overrides["qemu.gles"] = if (s.gpu) "1" else "0"
         // SwiftShader (GLES 2/3 on the CPU) where the engine has it for this release
         // (8.0+ libEGL picks the driver by name: 1 is the emulator's host GPU pipe, 2 is SwiftShader)
@@ -421,10 +399,9 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         else overrides["debug.hwui.renderer"] = "skiagl"
         // PBO для текстур шрифтов (hwui 4.4+ на GLES3) ломают часть драйверов (Mali) — грузим текстуры напрямую
         if (HostInfo.gpu().contains("mali")) overrides["ro.hwui.use_gpu_pixel_buffers"] = "false"
-        if (img.api in 19..20) overrides["persist.sys.dalvik.vm.lib"] = "libdvm.so"
-        // зигота 4.4+ заранее открывает EGL; дети после fork наследуют соединение моста, и гостевая
-        // библиотека моста уходит в бесконечную рекурсию (падение по стеку в каждом приложении)
-        if (img.api >= 19) overrides["ro.zygote.disable_gl_preload"] = "1"
+        // zygote pre-opens EGL; after fork the children inherit the bridge connection and the guest's
+        // bridge library recurses until the stack overflows in every app
+        overrides["ro.zygote.disable_gl_preload"] = "1"
         overrides.putAll(kernel.props)
         if (glBridge) {
             overrides["ro.hardware.egl"] = "aemu"
@@ -440,29 +417,18 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             overrides["ro.opengles.version"] = if (glInfo.contains("ES 3.1 to the guest")) "196609" else "196608"
         }
         // ART first boot compiles every app with dex2oat (minutes, single-threaded): by default only
-        // skip it (verify-none: ART verifies classes lazily when an app runs) and use several threads; "full compilation" in the settings keeps machine code
-        if (img.api >= 21) {
-            // (the native arm64 engine keeps this trade-off: a fast first boot instead of precompiled apps; the boot
-            // image is still compiled in full, it has its own filter)
-            if (!s.fullDexopt) overrides["dalvik.vm.dex2oat-filter"] = "verify-none"
-            overrides["dalvik.vm.dex2oat-flags"] = "-j" + Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            // 6.0 relocates the boot image to a random address (patchoat), which fails under qemu: keep it in place
-            if (img.api >= 23) {
-                overrides["dalvik.vm.extra-opts"] = "-Xnorelocate"
-                // installd's dex2oat starts its own runtime: without this it tries patchoat too and fails every app
-                overrides["dalvik.vm.dex2oat-flags"] = overrides["dalvik.vm.dex2oat-flags"] + " --runtime-arg -Xnorelocate"
-            }
-        }
-        // порты MIUI правят framework на smali так, что Dalvik-верификатор отвергает классы ядра
-        // (зигота падает на VerifyError) — на телефонах они живут с выключенной проверкой байткода
-        if (img.skin.contains("MIUI", true) && img.runtime == "dalvik") overrides["dalvik.vm.dexopt-flags"] = "v=n,o=a,m=y"
-        // Dalvik's first boot runs dexopt over every apk without an odex, one after another and translated (S III: 88
-        // apps, 104 s), and verification is most of it; like ART's verify-none above, unless "full compilation" is on
-        else if (img.runtime == "dalvik" && !s.fullDexopt) overrides["dalvik.vm.dexopt-flags"] = "v=n,o=a"
+        // skip it (verify-none: ART verifies classes lazily when an app runs) and use several threads;
+        // "full compilation" in the settings keeps machine code
+        if (!s.fullDexopt) overrides["dalvik.vm.dex2oat-filter"] = "verify-none"
+        overrides["dalvik.vm.dex2oat-flags"] = "-j" + Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        // the boot image is relocated to a random address (patchoat), which fails under qemu: keep it in place
+        overrides["dalvik.vm.extra-opts"] = "-Xnorelocate"
+        // installd's dex2oat starts its own runtime: without this it tries patchoat too and fails every app
+        overrides["dalvik.vm.dex2oat-flags"] = overrides["dalvik.vm.dex2oat-flags"] + " --runtime-arg -Xnorelocate"
         // MediaTek: звук, камера, радио ждут «NVRAM готов» от nvram_daemon, которого у нас нет
         if (TreeFixer.isMtkAudio(paths.root) || File(paths.root, "system/bin/nvram_daemon").isFile) overrides["nvram_init"] = "Ready"
-        // TouchWiz 4.1+: TvOutService and Samsung EDS look for HDMI/MHL hardware and keep crashing or blocking boot
-        if (img.api >= 16 && (img.skin.contains("TouchWiz", true) || img.skin.contains("One UI", true))) {
+        // Samsung TvOutService and EDS look for HDMI/MHL hardware and keep crashing or blocking boot
+        if (img.skin.contains("TouchWiz", true) || img.skin.contains("One UI", true)) {
             overrides["ro.tvout.enable"] = "false"
             overrides["ro.SecEDS.enable"] = "false"
         }
@@ -605,8 +571,8 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         sensors.start()
         mic.start()
         camera.start()
-        if (img.api >= 21) logd.start()
-        if (img.api >= 14) runCatching { dns.ensure() }
+        logd.start()
+        runCatching { dns.ensure() }
         // the RAM the guest is told it has (its /proc/meminfo, scaled by the kernel): the framework sizes its background by it
         runCatching {
             val f = File(paths.root, "dev/.aemu-ram")
@@ -690,11 +656,9 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             if (svc.name == "zygote" && plan.any { it.name == "apexd" })
                 waitFor("apexd", 15_000) { props.get("apexd.status") == "ready" }
             // 4.2+: заглушка bluetooth_manager до зиготы (system_server с ro.kernel.qemu=1 свою не поднимает)
-            if (svc.name == "zygote" && img.api >= 9 && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
-                // 2.3–4.1 look up "bluetooth" instead; without it BluetoothAdapter is null and the vendor's Bluetooth apps crash
-                val btName = if (img.api >= 17) "bluetooth_manager" else "bluetooth"
+            if (svc.name == "zygote" && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 startService(GuestService("aemu-bt", listOf("/system/bin/app_process",
-                    "-Djava.class.path=/system/framework/aemu-stubs.jar", "/system/bin", "app.aemu.stub.BtStub", btName), optional = true))
+                    "-Djava.class.path=/system/framework/aemu-stubs.jar", "/system/bin", "app.aemu.stub.BtStub", "bluetooth_manager"), optional = true))
             }
             // (well before zygote: apexd of 10+ looks for vold first and only then registers its own service, which the
             // package manager requires)
@@ -707,7 +671,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             if (svc.name == "zygote" && kernel.registeredNetwork && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 synchronized(procs) { procs.remove("aemu-net") }?.let { runCatching { it.destroyForcibly() } }
                 startService(GuestService("aemu-net", listOf("/system/bin/app_process",
-                    "-Djava.class.path=/system/framework/aemu-stubs.jar", "/system/bin", "app.aemu.stub.NetStub") + (if (Kernel64.forApi(img.api).ethernetStandIn) listOf("ethernet") else emptyList()), optional = true))
+                    "-Djava.class.path=/system/framework/aemu-stubs.jar", "/system/bin", "app.aemu.stub.NetStub"), optional = true))
             }
             if (svc.name == "zygote" && kernel.apexStandIn && File(paths.root, "system/framework/aemu-stubs.jar").isFile) {
                 apexStandInList()
@@ -734,7 +698,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         }
         if (!glDone) glUp()
         log("system started: ${alive().joinToString()}")
-        log("api=${img.api} engine=${img.engine} cpu=${if (img.api < 4) "arm926" else "default"} qemu=${overrides["ro.kernel.qemu"]}")
+        log("api=${img.api} engine=${img.engine} qemu=${overrides["ro.kernel.qemu"]}")
         watchdog()
     }
 
@@ -788,8 +752,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         var props = propsFile
         // звук: с ro.kernel.qemu=1 mediaserver берёт эмуляторный вывод в /dev/eac
         if (svc.name == "mediaserver") props = this.props.privateCopy("media", mapOf("ro.kernel.qemu" to "1"))
-        val argv = if (svc.name == "zygote" && !settings.jit && img.runtime == "dalvik")
-            svc.argv.take(1) + "-Xint:fast" + svc.argv.drop(1) else svc.argv
+        val argv = svc.argv
         // отладка: файл run/strace.<служба> включает трассировку системных вызовов qemu
         if (File(paths.bin, "strace.${svc.name}").exists()) extra["QEMU_STRACE"] = "1"
         if (props != null) extra["AEMU64_PROPS_FILE"] = props.absolutePath
@@ -830,9 +793,9 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         val pb = ProcessBuilder(cmd).directory(paths.bin).redirectErrorStream(true)
         pb.environment().clear()
         pb.environment().putAll(if (env.isEmpty()) mapOf("PATH" to "/system/bin") else env)
-        // 7.0+ zygote refuses to fork with pipes among its descriptors (it only reopens files and devices):
+        // zygote refuses to fork with pipes among its descriptors (it only reopens files and devices):
         // its stdio go straight to the log file and /dev/null, which the guest shim shows as /dev/null
-        val direct = name == "zygote" && img.api >= 24
+        val direct = name == "zygote"
         if (direct) {
             runCatching { log.appendText("\n=== $name ${stamp()} ===\n") }
             pb.redirectInput(File("/dev/null")).redirectOutput(ProcessBuilder.Redirect.appendTo(log))
@@ -996,8 +959,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
                 }.start()
                 return
             }
-            // below 4.1 (2.3, MIUI ICS) the animation does not quit by itself: killed, it leaves the GL bridge on its last frame
-            if (img.api < 16 || bootDoneAt != 0L || synchronized(procs) { procs.containsKey("bootanim") }) return
+            if (bootDoneAt != 0L || synchronized(procs) { procs.containsKey("bootanim") }) return
             InitPlan.optional("bootanim", img, paths.root)?.let { def ->
                 Thread { runCatching { startService(def) } }.start()
                 log("boot animation started")
@@ -1025,17 +987,15 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         if (kernel.webViewSingleProcess)
             runCatching { guestShell("cmd webviewupdate disable-multiprocess", 30_000) }
         TreeFixer(ctx, paths, img, ::log).noScreenSleep()
-        disableBrokenComponents()
-        if (img.api >= 24) runCatching { enableHome() }.onFailure { log("home screen check failed: $it") }
+        runCatching { enableHome() }.onFailure { log("home screen check failed: $it") }
         val spent = bootDoneAt - bootAt
         ImageStore.update(ctx, img.id) { cur -> cur.copy(lastBootMs = spent, bootCount = cur.bootCount + 1) }
         // System animations are off by default too: every frame the guest draws goes through the GL bridge, and a
-        // transition or an animator is a full-screen copy for nothing. (up to 4.1 these live in the system namespace)
-        val ns = if (img.api <= 16) "system" else "global"
+        // transition or an animator is a full-screen copy for nothing.
         r.run(listOf("/system/bin/sh", "-c",
             "export PATH=/system/bin:/system/xbin:\$PATH; svc power stayon true; " +
-                "settings put $ns window_animation_scale 0; settings put $ns transition_animation_scale 0; " +
-                "settings put $ns animator_duration_scale 0"), 60_000)
+                "settings put global window_animation_scale 0; settings put global transition_animation_scale 0; " +
+                "settings put global animator_duration_scale 0"), 60_000)
     }
 
     /**
@@ -1100,26 +1060,6 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         guestShell("pm enable $c; am start -a android.intent.action.MAIN -c android.intent.category.HOME", 30_000)
     }
 
-    /**
-     * 2.3–4.1 Google network location (in Play services and in Maps) calls TelephonyRegistry.listen with notifyNow at
-     * start: the reply of that call is lost between the nested oneway callback and the reply, and the service dies with
-     * "Unknown exception code" and a "has stopped" dialog on every boot. Nothing here needs network location.
-     */
-    private fun disableBrokenComponents() {
-        if (img.api !in 9..16) return
-        val marker = File(paths.root, "data/.aemu-components-disabled2")
-        if (marker.isFile) return
-        val list = listOf(
-            "com.google.android.location/com.google.android.location.NetworkLocationService",
-            "com.google.android.location/com.google.android.location.internal.server.NetworkLocationService",
-            "com.google.android.apps.maps/com.google.android.location.internal.server.NetworkLocationService",
-            "com.google.android.apps.maps/com.google.android.location.NetworkLocationService",
-        )
-        // PATH of 2.3–4.x starts with /sbin: the pm script's "app_process" is then looked up there and qemu gives up
-        for (c in list) runCatching { guestRunner.run(listOf("/system/bin/sh", "-c", "export PATH=/system/bin:/system/xbin:\$PATH; pm disable $c"), 120_000) }
-        runCatching { marker.writeText("1") }
-    }
-
     /** qemu maps a guest path into the tree only if the file exists there, so the shim's request file is pre-made */
     private val power: File get() = File(paths.root, "dev/aemu_power")
 
@@ -1130,7 +1070,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
             while (!stopping) {
                 Thread.sleep(3000)
                 if (power.length() > 0) { val v = runCatching { power.readText().trim() }.getOrDefault("reboot"); power.writeText(""); powerRequest(v) }
-                if (img.api >= 14) runCatching { dns.ensure() }
+                runCatching { dns.ensure() }
                 val dead = synchronized(procs) { procs.filter { !it.value.isAlive }.keys.toList() }
                 for (name in dead) {
                     if (stopping) break

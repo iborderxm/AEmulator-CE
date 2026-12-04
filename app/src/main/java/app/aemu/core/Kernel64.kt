@@ -49,15 +49,6 @@ enum class Kernel64(
     /** The name libEGL knows the engine's GLES implementation by (lib<API>_<name>.so). 6.0 and 8.0+ take whatever
      *  sits in the directory; 7.x on an "emulator with a GPU" loads the name "emulation" and nothing else. */
     val eglName: String = "swiftshader",
-    /** the firmware's libEGL may still pick its driver by the tags of egl.cfg (vendor builds of 5.x) */
-    val eglCfgTags: Boolean = false,
-    /** the 32-bit libc may read /proc/self/task/<tid>/maps for the main stack (Qualcomm builds of 5.1), which
-     *  qemu-arm does not answer: the library is pointed at /proc/self/maps */
-    val taskMapsIsSelfMaps: Boolean = false,
-    /** The kernel ships a gralloc that gives out handles in the layout of Samsung's Exynos gralloc
-     *  (libgralloc_exynos.so next to the system libraries): it goes in place of the firmware's default one where libgui checks every queued
-     *  buffer for that layout (TouchWiz), and nowhere else. */
-    val exynosHandles: Boolean = false,
     /** The kernel ships a gralloc that gives out handles in the layout of Qualcomm's gralloc (libgralloc_qcom.so next
      *  to the system libraries): it goes in place of the firmware's default one where the firmware's SurfaceFlinger is
      *  Qualcomm's, which reads "secure display" and "external only" out of every layer's handle and hides the layer,
@@ -66,18 +57,6 @@ enum class Kernel64(
     /** The infrared feature is declared only while an infrared HAL is in place: a firmware with a default one keeps
      *  it (MIUI), one that had only its board's (TouchWiz: consumerir.exynos5.so, set aside) loses the declaration. */
     val irFollowsHal: Boolean = false,
-    /** The firmware's 32-bit AudioFlinger may be one with a 64-bit audio_format_t (TouchWiz): it gets the build of the
-     *  audio HAL that returns formats that way. */
-    val wideAudioFormat: Boolean = false,
-    /** The settings are XML files (6.0+), written by the engine after the first boot: screen always on, device set
-     *  up, setup wizards off. Per kernel, as each release's files are checked. */
-    val xmlSettings: Boolean = false,
-    /** The firmware's boot image is linked into /data/dalvik-cache where its ART wants a copy there (TouchWiz: it
-     *  empties the cache at every start otherwise, and every app is compiled again on every boot). */
-    val bootImageInCache: Boolean = false,
-    /** Where the firmware declares no Ethernet service, the engine's network process registers an empty one: the
-     *  guest's network is an Ethernet one, and a vendor's System UI may ask the service about it unchecked (TouchWiz). */
-    val ethernetStandIn: Boolean = false,
     /** The engine's network process registers the guest's network with ConnectivityService (NetStub): without one
      *  the system reports no active network and browsers stay offline. The 32-bit engine takes it by API range (5.0-7.x). */
     val registeredNetwork: Boolean = false,
@@ -93,9 +72,6 @@ enum class Kernel64(
      *  TouchWiz on Exynos: its frequency service reads the board's CPU, GPU and memory bus frequency tables, hands
      *  out null for a missing one, and Samsung's own apps index the table unchecked (GameService dies at every boot). */
     val sysFiles: Map<String, String> = emptyMap(),
-    /** The engine's name lookup service finds out which layout of the answer the firmware's libc reads: 5.1 changed
-     *  it, and a vendor's 5.1 may still have the libc of 5.0 (TouchWiz), for which every lookup failed. */
-    val dnsLayoutProbe: Boolean = false,
     /** properties this kernel sets over the firmware's own */
     val props: Map<String, String> = emptyMap(),
     /** properties this kernel sets where the firmware has none of its own (a generic system image over the engine's
@@ -227,37 +203,12 @@ enum class Kernel64(
      *  side at all: from 12 on the system has no VNDK the 8.1-built HALs of the base set could link against. */
     val ownVendorUnderGsi: Boolean = false,
 ) {
-    // Android 5.0: starts as kernel 23
-    A5_0("21", 21..21, registeredNetwork = true, eglCfgTags = true, trafficAccounting = true, treble = false, eglDir = "system/lib64/egl", gles = "1", absentFeatures = emptyList(),
-        procFiles = mapOf("asound/cards" to "--- no soundcards ---\n")),
-    // Android 5.1: starts as kernel 23. A board's own infrared HAL (consumerir.<board>.so) is set aside with the other
-    // vendor HALs, and 5.1 takes "feature declared, HAL missing" for fatal.
-    A5_1("22", 22..22, registeredNetwork = true, dnsLayoutProbe = true, exynosHandles = true, wideAudioFormat = true, bootImageInCache = true, ethernetStandIn = true, eglCfgTags = true, taskMapsIsSelfMaps = true, trafficAccounting = true, treble = false, eglDir = "system/lib64/egl", gles = "1",
-        absentFeatures = listOf("consumerir"),
-        standInServices = mapOf("Exynos.HWCService" to "system/lib64/libsurfaceflinger.so"),
-        sysFiles = mapOf(
-            "power/cpufreq_table" to "1500000 1400000 1300000 1200000 1100000 1000000 900000 800000 700000 600000 500000 400000\n",
-            "devices/14ac0000.mali/dvfs_table" to "772 700 600 544 420 350 266\n",
-            "devices/platform/exynos7-devfreq-mif/devfreq/exynos7-devfreq-mif/available_frequencies" to
-                "1552000 1456000 1264000 1068000 828000 676000 543000 416000 348000 276000\n",
-            "devices/platform/exynos5-devfreq-mif/devfreq/exynos5-devfreq-mif/available_frequencies" to
-                "825000 728000 633000 543000 413000 275000 206000 165000 138000\n"),
-        procFiles = mapOf("asound/cards" to "--- no soundcards ---\n")),
-    // Android 6.0
-    A6("23", 23..23, gpuBridge64 = true, gpuBridgeMode = "3", registeredNetwork = true, exynosHandles = true, irFollowsHal = true, wideAudioFormat = true, xmlSettings = true, bootImageInCache = true, ethernetStandIn = true, treble = false, eglDir = "system/lib64/egl", gles = "1", absentFeatures = emptyList(),
-        // Qualcomm's boot animation (MIUI 9) reads the list of sound cards and takes a missing file for an open one
-        // (it dies at once and the boot goes on without an animation); the phone's own list is not readable
-        procFiles = mapOf("asound/cards" to "--- no soundcards ---\n"),
-        // The storage the engine's vold announces is an emulated one. A firmware that kept the SDK emulator's
-        // init.goldfish.rc (TouchWiz) declares the primary storage physical there, and its storage service then
-        // never mounts the emulated volume: no /sdcard for the apps.
-        props = mapOf("ro.vold.primary_physical" to "0")),
-    // Android 7.0: starts as kernel 23
-    A7_0("24", 24..24, registeredNetwork = true, qcomHandles = true, irFollowsHal = true, xmlSettings = true, treble = false, eglDir = "system/lib64/egl", gles = "1", absentFeatures = emptyList(),
+    // Android 7.0
+    A7_0("24", 24..24, registeredNetwork = true, qcomHandles = true, irFollowsHal = true, treble = false, eglDir = "system/lib64/egl", gles = "1", absentFeatures = emptyList(),
         eglName = "emulation",
         procFiles = mapOf("asound/cards" to "--- no soundcards ---\n")),
-    // Android 7.1: starts as kernel 23
-    A7_1("25", 25..25, gpuBridge64 = true, gpuBridgeMode = "1", bridgeAsEmulation = true, registeredNetwork = true, qcomHandles = true, irFollowsHal = true, xmlSettings = true, treble = false, eglDir = "system/lib64/egl", gles = "1", absentFeatures = emptyList(),
+    // Android 7.1
+    A7_1("25", 25..25, gpuBridge64 = true, gpuBridgeMode = "1", bridgeAsEmulation = true, registeredNetwork = true, qcomHandles = true, irFollowsHal = true, treble = false, eglDir = "system/lib64/egl", gles = "1", absentFeatures = emptyList(),
         eglName = "emulation",
         procFiles = mapOf("asound/cards" to "--- no soundcards ---\n"),
         // The first boot runs dex2oat over every app that came without compiled code (Google's apps on Xperia), one
@@ -614,6 +565,6 @@ enum class Kernel64(
 
     companion object {
         /** A release nobody has brought up yet runs on the nearest older kernel. */
-        fun forApi(api: Int): Kernel64 = entries.firstOrNull { api in it.apis } ?: entries.lastOrNull { api > it.apis.last } ?: A6
+        fun forApi(api: Int): Kernel64 = entries.firstOrNull { api in it.apis } ?: entries.lastOrNull { api > it.apis.last } ?: A7_0
     }
 }

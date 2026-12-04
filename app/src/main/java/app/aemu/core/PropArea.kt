@@ -33,7 +33,7 @@ abstract class PropArea(protected val b: ByteBuffer, protected val chan: FileCha
         const val VERSION_V2 = 0xfc6ed0ab.toInt()
 
         /** Создаёт пустую область в файле: v2 для Oreo+ (API 26+), v1 для более старых. */
-        fun create(f: File, api: Int = 19): PropArea {
+        fun create(f: File, api: Int = 24): PropArea {
             f.parentFile?.mkdirs()
             RandomAccessFile(f, "rw").use { it.setLength(0); it.setLength(SIZE.toLong()) }
             val ch = RandomAccessFile(f, "rw").channel

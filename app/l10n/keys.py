@@ -9,7 +9,7 @@ KEYS = [
     "import_running", "import_done", "import_start", "import_ready", "ok",
     "last_boot", "start", "rename",
     "help_title", "help_text",
-    "vs_screen", "vs_fixed_2x", "vs_screen_hint", "vs_perf",
+    "vs_screen", "vs_screen_hint", "vs_perf",
     "vs_gpu", "vs_gpu_sub", "vs_hwui", "vs_hwui_sub", "vs_jit", "vs_jit_sub",
     "vs_legacy", "vs_legacy_sub", "vs_lowram", "vs_lowram_sub", "vs_proxy", "vs_proxy_sub",
     "vs_controls", "vs_nav", "vs_nav_sub", "vs_awake", "vs_awake_sub", "vs_single", "vs_single_sub",

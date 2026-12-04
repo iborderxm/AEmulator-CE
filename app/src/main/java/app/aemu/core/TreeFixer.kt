@@ -193,75 +193,7 @@ class TreeFixer(
          * calls went from 2 to 9.
          */
         File(root, "dev/tty0").let { if (!it.isFile) { it.createNewFile() } }
-        /*
-         * Let liblog write to stderr so LOGE is visible from the host.
-         *
-         * On this image SurfaceFlinger and mediaserver exit with code 255 — main() returning an error —
-         * and the reason is only ever written through LOGE, which liblog sends to /dev/log/main. Their
-         * stdout is block buffered, so the files end up holding nothing but the banner: measured,
-         * host-surfaceflinger.log was 264 bytes of separator lines. /dev/log/main cannot simply be
-         * replaced, it is opened by path from liblog.
-         *
-         * Instead: create /dev/stdout as a link to the guest's own fd 1, and rewrite the string
-         * liblog opens. "/dev/log/main" is 13 bytes plus NUL; "/dev/stdout" fits in the same slot with
-         * the remaining bytes zeroed, so nothing else in the library has to move.
-         */
-        /*
-         * Android 1.x only. On 2.x+ liblog works and its ring is what logcat reads — rewriting the
-         * path there breaks the whole logging system of the guest.
-         */
-        if (img.api < 4) runCatching {
-            /*
-             * A plain file, not a link to /proc/self/fd/1.
-             * The link was the first attempt and it silently failed: qemu's linux-user does not give
-             * the guest a working /proc/self/fd, so liblog's open() returned an error, it dropped the
-             * write, and the log stayed empty — the very thing this is meant to fix. A real file in
-             * the tree always opens, and the host can read it afterwards.
-             */
-            File(root, "dev/stdout").let { f ->
-                f.parentFile?.mkdirs()
-                if (f.exists() || java.nio.file.Files.isSymbolicLink(f.toPath())) f.delete()
-                f.createNewFile()
-                f.setReadable(true, false)
-                f.setWritable(true, false)
-            }
-            val liblog = File(root, "system/lib/liblog.so")
-            if (liblog.isFile) {
-                val b = liblog.readBytes()
-                val from = "/dev/log/main".toByteArray(Charsets.ISO_8859_1)
-                val to = "/dev/stdout".toByteArray(Charsets.ISO_8859_1)
-                var hit = -1
-                for (i in 0..(b.size - from.size)) {
-                    var ok = true
-                    for (k in from.indices) if (b[i + k] != from[k]) { ok = false; break }
-                    if (ok) { hit = i; break }
-                }
-                if (hit < 0) log("log: liblog has no /dev/log/main string, LOGE stays invisible")
-                else if (b[hit + from.size] != 0.toByte()) { /* already part of a longer path */ }
-                else {
-                    for (k in to.indices) b[hit + k] = to[k]
-                    for (k in to.size until from.size + 1) b[hit + k] = 0
-                    liblog.writeBytes(b)
-                    log("log: liblog now writes to /dev/stdout, LOGE reaches the log files")
-                }
-            }
-        }
         makeFb()
-        /*
-         * Android 1.x: render straight into the mapped framebuffer.
-         *
-         * The emulated fb0 keeps yres_virtual == yres, so libui's EGLDisplaySurface logs "page flipping
-         * not supported", clears PAGE_FLIP and allocates its back buffer with malloc(). SurfaceFlinger
-         * then renders into that heap buffer and swapBuffers() returns without copying it anywhere —
-         * and on this image SurfaceFlinger never gets past its screen loop at all: it never calls
-         * addService, so servicemanager has no "SurfaceFlinger" entry and system_server sits on
-         * "Waiting for sevice SurfaceFlinger..." forever. Measured from the daemon log: 4 addService
-         * calls from servicemanager, 3 from mediaserver, 1 from power — none from SurfaceFlinger.
-         *
-         * The patch makes the no-flip branch hand back the mmap'ed framebuffer as the back buffer, so
-         * there is nothing to copy and PAGE_FLIP no longer matters.
-         */
-        FbDirectPatch.apply(root, img.api, log)
     }
     /**
      * Скрипты am/pm/input/monkey… в старых прошивках начинаются с «# Script…» без #!. Ядро на такой
@@ -365,15 +297,12 @@ class TreeFixer(
             append("key 113 VOLUME_MUTE\n")
             append("key 212 CAMERA\n")
             append("key 103 DPAD_UP\nkey 108 DPAD_DOWN\nkey 105 DPAD_LEFT\nkey 106 DPAD_RIGHT\nkey 232 DPAD_CENTER\n")
-            // APP_SWITCH exists from 3.0; older layouts reject unknown labels and drop the whole file
-            if (img.api >= 11) {
-                append("key ${InputService.KEY_APPSELECT} APP_SWITCH\n")
-                append("key 254 APP_SWITCH\n")
-                append("key 187 APP_SWITCH\n")
-            }
+            append("key ${InputService.KEY_APPSELECT} APP_SWITCH\n")
+            append("key 254 APP_SWITCH\n")
+            append("key 187 APP_SWITCH\n")
         }.let {
-            // 5.0 dropped the WAKE flags from the layout syntax: an unknown flag makes the guest reject the whole file
-            if (img.api >= 21) it.replace(" WAKE_DROPPED", "").replace(" WAKE", "") else it
+            // the guest rejects unknown flags, so the WAKE flags are dropped from the layout
+            it.replace(" WAKE_DROPPED", "").replace(" WAKE", "")
         }
         val targets = listOf(
             f, vf,
@@ -402,7 +331,7 @@ class TreeFixer(
                         s = s.replace("key 102 MOVE_HOME", "key 102 HOME")
                         changed = true
                     }
-                    if (!s.contains("APP_SWITCH") && img.api >= 11) {
+                    if (!s.contains("APP_SWITCH")) {
                         s += "\n# AEmulatorCE navigation recents keys\nkey 580 APP_SWITCH\nkey 187 APP_SWITCH\nkey 254 APP_SWITCH\n"
                         changed = true
                     }
@@ -439,10 +368,6 @@ class TreeFixer(
 
     private fun contains(f: File, text: String): Boolean = runCatching {
         f.isFile && String(f.readBytes(), Charsets.ISO_8859_1).contains(text)
-    }.getOrDefault(false)
-
-    private fun exynosLibgui(lib: String): Boolean = runCatching {
-        String(File(root, "system/$lib/libgui.so").readBytes(), Charsets.ISO_8859_1).contains("invalid gralloc handle (at %p)")
     }.getOrDefault(false)
 
     private data class VintfHal(val start: Int, val end: Int, val name: String, val versions: List<String>)
@@ -591,21 +516,11 @@ class TreeFixer(
             dst.delete()
             if (parked.renameTo(dst)) log("${dst.name}: the firmware's own file is back")
         }
-        // Samsung's libgui (see the gralloc rule below) is not the library AOSP's SurfaceFlinger was built against:
-        // the consumer side of the buffer queue is laid out differently and the first queued frame crashes in it.
-        // Such firmware keeps its own SurfaceFlinger.
-        val ownSf = kernel.exynosHandles && exynosLibgui("lib64")
         // The sound trigger service of the engine only hosts the firmware's own implementation; where there is none (a
         // generic system image) it exits at once, and its manifest entry makes system_server wait for it forever.
         val soundTriggerImpl = File(root, "vendor/lib64/hw").list().orEmpty().any { it.startsWith("android.hardware.soundtrigger@") && it.endsWith("-impl.so") }
         for ((n, asset) in files) {
             if (!soundTriggerImpl && "aemu-soundtrigger" in n) { File(root, n.replace('#', '/')).delete(); continue }
-            if (ownSf && (n == "system#bin#surfaceflinger" || n == "system#lib64#libsurfaceflinger.so")) {
-                val parked = File(root, "system/.aemu-parked/$n")
-                val own = File(root, n.replace('#', '/'))
-                if (parked.isFile) { own.delete(); if (parked.renameTo(own)) log("${own.name}: the firmware's own file is back") }
-                continue
-            }
             // (the 32-bit driver goes next to the 64-bit one: a Treble firmware's libEGL loads drivers in the vendor
             // namespace of the linker, which does not reach /system/lib/egl - "couldn't find an OpenGL ES
             // implementation" in every 32-bit app of MIUI 10)
@@ -639,87 +554,27 @@ class TreeFixer(
             val link = File(f.parentFile, f.name.replace("_swiftshader.so", "_${kernel.eglName}.so"))
             if (!isLink(link)) { link.delete(); runCatching { Os.symlink(f.name, link.path) } }
         }
-        // A vendor libEGL that still reads egl.cfg (MediaTek on 5.x: "0 1 mtk") asks for the driver by the tag written
-        // there, whatever is in the folder: the file names SwiftShader instead (a link under the vendor's tag would
-        // load a second copy of each library on 5.x, and SwiftShader's EGL and GLES would not see each other).
-        // 32-bit programs find no driver of that name and stay on the software renderer of the first line.
-        if (kernel.eglCfgTags) {
-            val cfg = File(root, "system/lib/egl/egl.cfg")
-            val rom = File(root, "system/lib/egl/egl.cfg.rom")
-            if (cfg.isFile) runCatching {
-                val lines = cfg.readLines()
-                val out = lines.map { l ->
-                    val t = l.trim().split(Regex("\\s+"))
-                    if (t.size == 3 && !l.trim().startsWith("#") && t[2] != "android") "${t[0]} ${t[1]} swiftshader" else l
-                }
-                if (out != lines) {
-                    if (!rom.isFile) cfg.copyTo(rom)
-                    cfg.writeText(out.joinToString("\n", postfix = "\n"))
-                    log("egl.cfg: the vendor's driver tag replaced with SwiftShader")
-                }
-            }
-        }
-        // Samsung's ART empties /data/dalvik-cache at every start when the cache holds no copy of the boot image
-        // ("PruneDalvikCache : File Not Exist"): every app is then compiled again on every boot, minutes of
-        // "Optimising app N of M". A phone has that copy from relocating the image at first boot; here the image
-        // stays where it was built for (-Xnorelocate), so the firmware's own files are linked into the cache.
-        if (kernel.bootImageInCache) for ((lib, isa) in listOf("lib64" to "arm64", "lib" to "arm")) runCatching {
-            if (!contains(File(root, "system/$lib/libart.so"), "PruneDalvikCache : File Not Exist")) return@runCatching
-            for (ext in listOf("art", "oat")) {
-                val src = File(root, "system/framework/$isa/boot.$ext")
-                val dst = File(root, "data/dalvik-cache/$isa/system@framework@boot.$ext")
-                if (!src.isFile || (dst.isFile && dst.length() == src.length())) continue
-                dst.parentFile?.mkdirs()
-                dst.delete()
-                runCatching { Os.link(src.absolutePath, dst.absolutePath) }.onFailure { src.copyTo(dst, overwrite = true) }
-                dst.setReadable(true, false)
-                log("dalvik-cache/$isa: boot.$ext of the firmware linked in")
-            }
-        }
-        // Samsung's libgui on Exynos (TouchWiz) takes every queued buffer for one of its own gralloc and writes into
-        // the handle; with the default gralloc's handle it writes through a null pointer and SurfaceFlinger dies on
-        // the first frame. Where libgui has that check, the kernel's gralloc of the same buffers and Samsung's
-        // handle layout goes in front of the firmware's default one (kept next to it as libgralloc_rom.so).
         // Qualcomm's SurfaceFlinger reads its gralloc's flags out of every layer's handle: the same way, the kernel's
         // gralloc with Qualcomm's handle layout goes in front where the firmware's SurfaceFlinger is that one.
         val qcomSf = kernel.qcomHandles && runCatching {
             String(File(root, "system/lib64/libsurfaceflinger.so").readBytes(), Charsets.ISO_8859_1).contains("ExSurfaceFlinger")
         }.getOrDefault(false)
-        for ((on, name) in listOf(kernel.exynosHandles to "exynos", kernel.qcomHandles to "qcom")) if (on) for (lib in listOf("lib64", "lib")) runCatching {
+        if (kernel.qcomHandles) for (lib in listOf("lib64", "lib")) runCatching {
             // (a Treble release keeps its gralloc on the vendor side)
             val side = if (kernel.treble) "vendor" else "system"
-            val wrap = File(root, "$side/$lib/libgralloc_$name.so")
+            val wrap = File(root, "$side/$lib/libgralloc_qcom.so")
             val hw = File(root, "$side/$lib/hw/gralloc.default.so")
             val rom = File(root, "$side/$lib/libgralloc_rom.so")
             val gui = File(root, "system/$lib/libgui.so")
             if (!wrap.isFile || !hw.isFile || !gui.isFile) return@runCatching
             val inPlace = hw.length() == wrap.length() && hw.readBytes().contentEquals(wrap.readBytes())
-            val wanted = if (name == "exynos") exynosLibgui(lib) else qcomSf
-            if (wanted && !inPlace) {
+            if (qcomSf && !inPlace) {
                 if (!rom.isFile) hw.renameTo(rom)
                 wrap.copyTo(hw, overwrite = true)
                 hw.setReadable(true, false)
-                log("$lib: gralloc with ${if (name == "exynos") "Samsung" else "Qualcomm"}'s handle layout in front of the firmware's")
-            } else if (!wanted && inPlace && rom.isFile) {
+                log("$lib: gralloc with Qualcomm's handle layout in front of the firmware's")
+            } else if (!qcomSf && inPlace && rom.isFile) {
                 hw.delete(); rom.renameTo(hw)
-            }
-        }
-        // Qualcomm's 32-bit libc of 5.1 looks for the main thread's stack in /proc/self/task/<tid>/maps, a file qemu-arm
-        // does not describe to its guest: the program reads the translator's own stack, cut to 32 bits, and ART
-        // aborts ("stack variable above the stack end") in patchoat and in the 32-bit zygote. /proc/self/maps is the
-        // same list, and that one qemu-arm answers itself; the name in the library is shortened to it.
-        if (kernel.taskMapsIsSelfMaps) {
-            val libc = File(root, "system/lib/libc.so")
-            if (libc.isFile) runCatching {
-                val d = libc.readBytes()
-                val a = "/proc/self/task/%d/maps".toByteArray() + 0
-                val b = "/proc/self/maps".toByteArray()
-                val at = (0..d.size - a.size).firstOrNull { i -> a.indices.all { d[i + it] == a[it] } }
-                if (at != null) {
-                    a.indices.forEach { d[at + it] = if (it < b.size) b[it] else 0 }
-                    libc.writeBytes(d)
-                    log("libc.so (32-bit): the main thread's stack is read from /proc/self/maps")
-                }
             }
         }
         // the Java stubs (bluetooth manager, network, tool runner) are dex code: the same jar as for 32-bit guests
@@ -969,9 +824,8 @@ class TreeFixer(
     }
 
     private fun makeUserZeroLink() {
-        if (img.api < 14) return // ICS installd creates /data/user/0 too; an absolute link points at the host /data
-        // 7.0+: vold prepares the device-encrypted per-user dirs; without it installd cannot create app DE storage
-        if (img.api >= 24) for (d in listOf("data", "user_de/0", "misc_ce/0", "misc_de/0", "system_ce/0", "system_de/0", "media/0", "misc/profiles/cur/0", "misc/profiles/ref"))
+        // vold prepares the device-encrypted per-user dirs; without them installd cannot create app DE storage
+        for (d in listOf("data", "user_de/0", "misc_ce/0", "misc_de/0", "system_ce/0", "system_de/0", "media/0", "misc/profiles/cur/0", "misc/profiles/ref"))
             File(root, "data/$d").mkdirs()
         val user = File(root, "data/user").apply { mkdirs() }
         val zero = File(user, "0")
@@ -996,29 +850,6 @@ class TreeFixer(
         for (n in listOf("binder", "hwbinder", "vndbinder", "ashmem")) {
             File(root, "dev/$n").let {
                 if (!it.exists()) { it.parentFile?.mkdirs(); it.createNewFile() }
-                /*
-                 * ashmem needs a length, not just an inode.
-                 *
-                 * MemoryHeapBase opens /dev/ashmem and mmaps it, and mmapping a zero length file
-                 * fails no matter what the guest asks for. With an empty file SurfaceFlinger stopped
-                 * right after "SurfaceFlinger's main thread ready to run. Initializing graphics
-                 * H/W" and never printed the EGL config list, never reached addService, and left
-                 * system_server on "Waiting for sevice SurfaceFlinger..." for the whole run. Given
-                 * a real length the same image reports "EGL informations" and the compositor comes
-                 * up. The file is sparse, so the length costs no storage.
-                 */
-                /*
-                 * Android 1.x only: ashmem as a plain file with a length.
-                 *
-                 * MemoryHeapBase mmaps /dev/ashmem, and a zero length file cannot be mapped, which left
-                 * SurfaceFlinger stopped right after "Initializing graphics H/W". 1.x has no other heap
-                 * provider, so it needs the length. 2.x+ images carry their own ashmem path in the engine
-                 * and must be left exactly as they were — sizing the file here made working 2.x builds
-                 * fail.
-                 */
-                if (img.api < 4 && n == "ashmem" && it.length() < (1 shl 20)) {
-                    java.io.RandomAccessFile(it, "rw").use { f -> f.setLength(1L shl 20) }
-                }
             }
         }
         File(root, "dev/cpuctl").takeIf { it.exists() }?.let { wipe(it) }
@@ -1550,7 +1381,6 @@ class TreeFixer(
     private fun audioPolicy() {
         val cur = File(root, "system/etc/audio_policy.conf")
         val rom = File(root, "system/etc/audio_policy.conf.rom")
-        if (!cur.isFile && !rom.isFile && img.api < 16) return
         val text = """
                 |# создано AEmulatorCE: единственный модуль — звуковой HAL эмулятора
                 |global_configuration {
@@ -1709,9 +1539,8 @@ class TreeFixer(
         }.onFailure { log("owners: ${it.message}") }
     }
 
-    /** Пропустить миграцию PRE_BOOT_COMPLETED (4.x): под эмуляцией она занимает минуты. */
+    /** Skip the PRE_BOOT_COMPLETED migration: under emulation it takes minutes. */
     fun skipPreBoot(props: PropService) {
-        if (img.api < 14) return
         val f = File(root, "data/system/called_pre_boots.dat")
         val rel = props.get("ro.build.version.release") ?: img.release
         val code = props.get("ro.build.version.codename") ?: "REL"
@@ -1733,10 +1562,9 @@ class TreeFixer(
     /** Экран не гаснет, данные «включены»: прямо в базе настроек (есть после первой загрузки). */
     fun noScreenSleep() {
         val db = File(root, "data/data/com.android.providers.settings/databases/settings.db")
-        // settings.db отсутствует при первом запуске (PMS создаёт его позже). Пишем XML-файлы настроек —
-        // PMS читает их как fallback, и device_provisioned==1 срабатывает ещё до того, как wizard успеет стартовать.
-        // Это критично для API 12+, где заводские settings_*.xml уже лежат в формате ABX (бинарном): xmlSettings()
-        // заменяет их на текстовый формат с нужными значениями.
+        // settings.db is absent on the first boot (PMS creates it later). Write the XML settings files: PMS reads
+        // them as a fallback, and device_provisioned==1 takes effect before the wizard can start. Factory
+        // settings_*.xml are ABX (binary), so xmlSettings() replaces them with text files carrying our values.
         if (!db.isFile) { xmlSettings(); disableSetupWizards(); return }
         runCatching {
             SQLiteDatabase.openDatabase(db.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { d ->
@@ -1749,16 +1577,14 @@ class TreeFixer(
                     if (d.update(table, cv, "name=?", arrayOf(name)) == 0) d.insert(table, null, cv)
                 }
                 put("system", "screen_off_timeout", "2147483647")
-                val t = if (img.api >= 17) "global" else "system"
-                put(t, "stay_on_while_plugged_in", "7")
-                put(if (img.api >= 17) "global" else "secure", "mobile_data", "1")
-                put(if (img.api >= 17) "global" else "secure", "package_verifier_enable", "0")
-                put(if (img.api >= 17) "global" else "secure", "install_non_market_apps", "1")
+                put("global", "stay_on_while_plugged_in", "7")
+                put("global", "mobile_data", "1")
+                put("global", "package_verifier_enable", "0")
+                put("global", "install_non_market_apps", "1")
                 put("secure", "install_non_market_apps", "1")
-                if (img.api >= 17) put("global", "verifier_verify_adb_installs", "0")
-                // мастер первого запуска считаем пройденным: иначе он остаётся «домашним экраном»,
-                // и кнопка «Домой» открывает его (у Samsung — чёрный экран на минуты)
-                put(if (img.api >= 17) "global" else "secure", "device_provisioned", "1")
+                put("global", "verifier_verify_adb_installs", "0")
+                // the first-run wizard is marked done: otherwise Home opens it (a black screen for minutes on Samsung)
+                put("global", "device_provisioned", "1")
                 put("secure", "user_setup_complete", "1")
             }
         }.onFailure { log("settings: database failed to open: ${it.message}") }
@@ -1815,7 +1641,7 @@ class TreeFixer(
     /** Отключает пакеты мастеров первого запуска в package-restrictions.xml (enabled="2" = выключен). */
     private fun disableSetupWizards() {
         val restrictions = File(root, "data/system/users/0/package-restrictions.xml")
-        // packages.xml is ABX (binary) on API 12+, so plain readText() returns gibberish and we can't detect which
+        // packages.xml is ABX (binary), so plain readText() returns gibberish and we can't detect which
         // wizards are present. Simply disable all known first-run wizards unconditionally — if none of them is
         // installed the entries are harmless; if any is present it will be disabled at the very first boot.
         var xml = runCatching { restrictions.readText() }.getOrNull()?.takeIf { it.contains("</package-restrictions>") }
@@ -1853,7 +1679,6 @@ class TreeFixer(
      * "sys/class/power_supply" (resolved from the services' working directory, run/, where sys links to root/sys).
      */
     private fun healthdRelativeSysfs(base: File) {
-        if (img.api < 21) return
         runCatching {
             val link = File(paths.bin, "sys")
             paths.bin.mkdirs()
@@ -1879,7 +1704,6 @@ class TreeFixer(
      * instead of the swi, in libc.so and in static binaries (healthd, ueventd…). Done once per image.
      */
     private fun personalityNoop() {
-        if (img.api < 23) return
         val stamp = File(root, ".aemu-personality")
         if (stamp.isFile && runCatching { stamp.readText().trim().toInt() }.getOrDefault(0) > 0) return
         val files = listOf(File(root, "system/lib/libc.so")) +
@@ -1924,13 +1748,12 @@ class TreeFixer(
      * persistent crash loops the whole system. There is no NFC to offer, so the app is moved out of the way.
      */
     private fun parkNfc() {
-        // 7.0+ zygote: the shim shows qemu's /dhd.owners descriptor under this whitelisted name; after fork
+        // zygote: the shim shows qemu's /dhd.owners descriptor under this whitelisted name; after fork
         // zygote reopens it by that path, which has to lead back to the same table
-        if (img.api >= 24) runCatching {
+        runCatching {
             val link = File(root, "system/framework/aemu-owners.jar")
             if (!isLink(link)) { link.delete(); Os.symlink(paths.owners.absolutePath, link.path) }
         }
-        if (img.api < 21) return
         val parked = File(root, "system/.aemu-parked").apply { mkdirs() }
         for (dir in listOf("system/app", "system/priv-app")) File(root, dir).listFiles()?.filter { it.name.startsWith("Nfc") }?.forEach { f ->
             val dst = File(parked, f.relativeTo(root).path.replace('/', '#'))
@@ -1939,7 +1762,6 @@ class TreeFixer(
     }
 
     private fun mainStackMaps() {
-        if (img.api < 23) return
         val libc = File(root, "system/lib/libc.so")
         runCatching {
             val d = libc.readBytes()

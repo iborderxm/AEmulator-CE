@@ -32,7 +32,6 @@ S = {
     "help_title": "Supported firmware",
     "help_text": "• Android 7.0–17 (API 24–37): arm64 firmware and GSIs, running natively on the phone.\n• Pure 32-bit firmware, 32-bit apps and 32-bit recovery are not supported.\n\nFormats:\n• CWM/TWRP recovery ZIP (MIUI, CyanogenMod, ports, most custom ROMs);\n• Samsung: Odin .tar / .tar.md5 or a ZIP with AP_*.tar.md5;\n• Google factory images (.tgz / .zip);\n• system.img (ext4, sparse), TWRP backup system.ext4.win;\n• OTA with system.new.dat(.br) + system.transfer.list.\n\nBest if the archive contains boot.img: the service start order is taken from it.",
     "vs_screen": "Guest screen",
-    "vs_fixed_2x": "Android 2.x uses a fixed 480×800 screen at 240 dpi.",
     "vs_screen_hint": "A smaller screen makes the system faster.",
     "vs_perf": "Performance",
     "vs_gpu": "Phone GPU",

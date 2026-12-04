@@ -228,7 +228,7 @@ def build_all_native(clang, strip):
                      "apwrap", "hostjni", "glroute", "glsplit", "gles1fix"):
             sh_in(comp)
     else:
-        # gles1fix patches the arm64 SwiftShader GLESv1 in the n64-22/23 guest sets, so it stays
+        # gles1fix patches the shared arm64 SwiftShader GLESv1 in n64-gl, so it stays
         sh_in("guestshim", env_extra={"AEMU_CURRENT_ONLY": "1"})
         sh_in("hostjni")
         sh_in("gles1fix")
@@ -252,12 +252,10 @@ def build_all_native(clang, strip):
         elif os.path.isfile(engine(tag, "system#lib64#hw#camera.default.so")):
             sh_in("camerahal", "build3.sh", tag, *(["camera_tags_29.h"] if tag == "29" else []))
 
-    # gralloc: the wrapper over AOSP's module, 6.0's system-side copy, and 17's stable-C mapper
+    # gralloc: the wrapper over AOSP's module and 17's stable-C mapper
     for tag in tags:
         if os.path.isfile(engine(tag, "vendor#lib64#libgralloc_aosp.so")):
             sh_in("grallocwrap", "build.sh", tag)
-    if os.path.isfile(engine("23", "system#lib64#libgralloc_aosp.so")):
-        sh_in("grallocwrap", "build23.sh")
     if os.path.isdir(os.path.join(ASSETS, "n64-37")):
         sh_in("gralloc5", "build.sh", "37")
 

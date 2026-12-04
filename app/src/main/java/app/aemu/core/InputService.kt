@@ -155,28 +155,12 @@ class InputService(private val paths: VmPaths, private val log: (String) -> Unit
         key(KEY_HOME, down)
     }
 
-    /**
-     * Recent apps. Handles AOSP (APP_SWITCH 580/187), MIUI (Menu on hardware keys),
-     * TouchWiz (Galaxy S5 recents key 254 / S3-S4 long Home chord), HTC Sense, and Sony Xperia.
-     */
-    fun recents(api: Int, skin: String) {
+    /** Recent apps: APP_SWITCH is mapped to 580/187/254 by TreeFixer for every supported skin. */
+    fun recents() {
         Thread {
-            when {
-                skin.contains("MIUI", true) && api < 21 -> {
-                    key(KEY_MENU, true); Thread.sleep(80); key(KEY_MENU, false)
-                }
-                skin.contains("TouchWiz", true) && api in 14..18 -> {
-                    home(true); Thread.sleep(600); home(false)
-                }
-                api >= 11 -> {
-                    // One key only: 580, 187 and 254 all map to APP_SWITCH (TreeFixer), and each press toggles
-                    // recents, so sending all three opened it and closed it again at once
-                    key(KEY_APPSELECT, true); Thread.sleep(80); key(KEY_APPSELECT, false)
-                }
-                else -> {
-                    home(true); Thread.sleep(600); home(false)
-                }
-            }
+            // One key only: 580, 187 and 254 all map to APP_SWITCH (TreeFixer), and each press toggles
+            // recents, so sending all three opened it and closed it again at once
+            key(KEY_APPSELECT, true); Thread.sleep(80); key(KEY_APPSELECT, false)
         }.start()
     }
 

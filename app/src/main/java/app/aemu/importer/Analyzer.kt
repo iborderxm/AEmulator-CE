@@ -75,7 +75,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
             ?: bootclasspathFromOdex() ?: bootclasspathGuess(api).takeIf { it.isNotEmpty() }
         val exports = LinkedHashMap<String, String>(dhdExports).apply { putAll(rc.exports); remove("BOOTCLASSPATH") }
         val dirs = (rc.dirs + dhdDirs).filter { it.startsWith("/data") || it.startsWith("/cache") || it.startsWith("/mnt") || it.startsWith("/storage") }.distinct()
-        if (api >= 17 && !exports.containsKey("EMULATED_STORAGE_TARGET") && exports["EXTERNAL_STORAGE"]?.startsWith("/storage/emulated") != false) {
+        if (!exports.containsKey("EMULATED_STORAGE_TARGET") && exports["EXTERNAL_STORAGE"]?.startsWith("/storage/emulated") != false) {
             exports.putIfAbsent("EXTERNAL_STORAGE", "/storage/emulated/legacy")
             exports["EMULATED_STORAGE_SOURCE"] = "/mnt/shell/emulated"
             exports["EMULATED_STORAGE_TARGET"] = "/storage/emulated"
@@ -84,7 +84,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         val vols = StorageList.read(root)
         val voldVols = vols.filter { !it.emulated }.map { it.mountPoint }
         val sdcard = vols.firstOrNull { it.primary && !it.emulated }?.mountPoint ?: exports["EXTERNAL_STORAGE"]?.takeIf { it.startsWith("/") }
-            ?: when { api <= 13 -> "/mnt/sdcard"; api <= 16 -> "/storage/sdcard0"; else -> "/storage/emulated/legacy" }
+            ?: "/storage/emulated/legacy"
 
         val warnings = ArrayList<String>()
         // the checks below refuse a tree that cannot boot at all: an import saves the user a machine that would
@@ -108,21 +108,18 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         }
         if (noBuildProp) warnings += "No system/build.prop: Android version was inferred from the system tree."
         if (rcFiles.isEmpty() && dhdBcp == null) warnings += "No boot.img in firmware: boot plan and BOOTCLASSPATH were guessed."
-        if (abi.startsWith("arm64") && api != 23) warnings += "64-bit firmware: the native arm64 engine is tuned for Android 6.0; other versions are experimental."
-        if (api >= 21) warnings += "Android ${release}: support is experimental (ART, SELinux)."
 
         val density = all["ro.sf.lcd_density"]?.toIntOrNull() ?: 240
         val engine = Engine.forApi(api)
         val settings = when {
             // 540×960 — лучший баланс скорости и чёткости под эмуляцией; поменять можно в настройках
             density <= 160 -> VmSettings(width = 480, height = 800, density = 240)
-            // a firmware made for a QHD panel (560 dpi and up) may have no layout that fits an hdpi screen: the Galaxy
-            // S6 launcher on 5.x gets a zero-wide item at 540×960/240 and dies in a loop; 720×1280/320 is the smallest
-            // screen it was checked on
+            // a firmware made for a QHD panel (560 dpi and up) may have no layout that fits an hdpi screen;
+            // 720×1280/320 is the smallest screen it was checked on
             density >= 560 -> VmSettings(width = 720, height = 1280, density = 320)
             // MIUI's live icons (Calendar, Weather: fancy_icons in the icon theme) have pictures for 440/480 only and
             // draw nothing at 240; its phones are xxhdpi, so it gets the phone's own screen
-            skin.startsWith("MIUI") && api >= 21 -> VmSettings(width = 1080, height = 1920, density = 480)
+            skin.startsWith("MIUI") -> VmSettings(width = 1080, height = 1920, density = 480)
             else -> VmSettings(width = 540, height = 960, density = 240)
         }
 
@@ -148,7 +145,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
             settings = settings,
             createdAt = System.currentTimeMillis(),
             sourceName = sourceName,
-            runtime = if (api >= 21) "art" else "dalvik",
+            runtime = "art",
             warnings = warnings,
             profileVersion = VERSION,
         )
@@ -157,30 +154,6 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
     companion object {
         const val VERSION = 14
 
-        private val LMK_DEFAULTS = listOf(
-            "ro.FOREGROUND_APP_ADJ" to "0", "ro.VISIBLE_APP_ADJ" to "1", "ro.PERCEPTIBLE_APP_ADJ" to "2",
-            "ro.HEAVY_WEIGHT_APP_ADJ" to "3", "ro.SECONDARY_SERVER_ADJ" to "4", "ro.BACKUP_APP_ADJ" to "5",
-            "ro.HOME_APP_ADJ" to "6", "ro.HIDDEN_APP_MIN_ADJ" to "7", "ro.EMPTY_APP_ADJ" to "15",
-            "ro.FOREGROUND_APP_MEM" to "2048", "ro.VISIBLE_APP_MEM" to "3072", "ro.PERCEPTIBLE_APP_MEM" to "4096",
-            "ro.HEAVY_WEIGHT_APP_MEM" to "4096", "ro.SECONDARY_SERVER_MEM" to "6144", "ro.BACKUP_APP_MEM" to "6144",
-            "ro.HOME_APP_MEM" to "6144", "ro.HIDDEN_APP_MEM" to "7168", "ro.EMPTY_APP_MEM" to "8192",
-            /*
-             * ActivityManagerService reads these two as well, with no fallback:
-             *
-             *   Integer.parseInt(SystemProperties.get("ro.CONTENT_PROVIDER_ADJ"))
-             *
-             * An absent value is "", parseInt throws NumberFormatException out of the AMS constructor,
-             * and the system server exits before starting a single service:
-             *
-             *   java.lang.NumberFormatException: unable to parse '' as integer
-             *       at com.android.server.am.ActivityManagerService.<init>(ActivityManagerService.java:1232)
-             *
-             * Measured on the ADP1 image: the property area had 84 entries with nine *_ADJ keys and the
-             * boot stopped right after "Starting Power Manager". 14 and 7680 are the AOSP values for the
-             * content provider slot.
-             */
-            "ro.CONTENT_PROVIDER_ADJ" to "14", "ro.CONTENT_PROVIDER_MEM" to "7680",
-        )
         private val NET_DEFAULTS = listOf(
             "net.tcp.buffersize.default" to "4096,87380,110208,4096,16384,110208",
             "net.tcp.buffersize.wifi" to "524288,1048576,2097152,262144,524288,1048576",
@@ -213,13 +186,8 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         val (api, rel) = when {
             has("system/apex") || has("apex") -> 29 to "10"
             has("system/bin/hwservicemanager") || has("system/etc/vintf") -> 26 to "8.0"
-            has("system/framework/arm64") || has("system/lib64") -> if (has("system/etc/init")) 24 to "7.0" else 23 to "6.0"
-            has("system/framework/arm/boot.oat") || has("system/framework/arm") -> if (has("system/lib/libandroid_runtime.so") && has("system/bin/fingerprintd")) 23 to "6.0" else 21 to "5.0"
-            has("system/framework/core-libart.jar") -> 19 to "4.4"
-            has("system/lib/libGLESv3.so") || has("system/bin/sdcard") -> 18 to "4.3"
-            has("system/lib/libskia.so") && has("system/framework/android.policy.jar") && has("system/lib/libhwui.so") -> 16 to "4.1"
-            has("system/framework/core.jar") -> 10 to "2.3"
-            else -> 10 to "2.3"
+            has("system/framework/arm64") || has("system/lib64") -> if (has("system/etc/init")) 24 to "7.0" else 0 to "unknown"
+            else -> 0 to "unknown"
         }
         return "# generated by AEmulator: firmware had no build.prop\nro.build.version.sdk=$api\nro.build.version.release=$rel\n" +
             "ro.product.model=Android\nro.product.brand=generic\nro.product.cpu.abi=" +
@@ -228,12 +196,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
 
     private fun guessApi(rel: String?): Int = when {
         rel == null -> 0
-        rel.startsWith("1.0") -> 1; rel.startsWith("1.1") -> 2; rel.startsWith("1.5") -> 3; rel.startsWith("1.6") -> 4
-        rel.startsWith("2.0") -> 5; rel.startsWith("2.1") -> 7; rel.startsWith("2.2") -> 8; rel.startsWith("2.3") -> 10
-        rel.startsWith("3.0") -> 11; rel.startsWith("3.1") -> 12; rel.startsWith("3.2") -> 13
-        rel.startsWith("4.0") -> 15; rel.startsWith("4.1") -> 16; rel.startsWith("4.2") -> 17; rel.startsWith("4.3") -> 18
-        rel.startsWith("4.4") -> 19; rel.startsWith("5.0") -> 21; rel.startsWith("5.1") -> 22
-        rel.startsWith("6") -> 23; rel.startsWith("7.0") -> 24; rel.startsWith("7") -> 25
+        rel.startsWith("7.0") -> 24; rel.startsWith("7") -> 25
         rel.startsWith("8.0") -> 26; rel.startsWith("8.1") -> 27; rel.startsWith("8") -> 26
         rel.startsWith("9") -> 28; rel.startsWith("10") -> 29; rel.startsWith("11") -> 30
         rel.startsWith("12") -> 31; rel.startsWith("13") -> 33; rel.startsWith("14") -> 34
@@ -245,13 +208,11 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         val man = (p["ro.product.manufacturer"] ?: p["ro.product.brand"] ?: "").lowercase()
         fun has(path: String) = File(root, path).exists()
         val brand = (p["ro.product.brand"] ?: "").lowercase()
-        val api = p["ro.build.version.sdk"]?.toIntOrNull() ?: guessApi(p["ro.build.version.release"])
         return when {
             // HyperOS keeps the ro.miui.* props of MIUI, so it is checked first
             p.containsKey("ro.mi.os.version.name") || p.containsKey("ro.mi.os.version.code") -> "HyperOS " + (p["ro.mi.os.version.name"] ?: "")
-            // Infinix: 4.x plain AOSP, 5.x XUI, 6.0+ XOS; Tecno: 4.x–5.x AOSP, 6.0+ HiOS
-            man.contains("infinix") || brand.contains("infinix") -> when { api >= 23 -> "XOS"; api >= 21 -> "XUI"; else -> "AOSP" }
-            man.contains("tecno") || brand.contains("tecno") -> if (api >= 23) "HiOS" else "AOSP"
+            man.contains("infinix") || brand.contains("infinix") -> "XOS"
+            man.contains("tecno") || brand.contains("tecno") -> "HiOS"
             // ro.build.version.oneui is a number: 60100 = One UI 6.1
             p.containsKey("ro.build.version.oneui") || p.containsKey("ro.build.version.sep") ->
                 "One UI " + (p["ro.build.version.oneui"]?.toIntOrNull()?.let { "${it / 10000}.${it / 100 % 100}" } ?: "")
@@ -332,10 +293,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         val fw = File(root, "system/framework")
         val names = fw.listFiles()?.map { it.name }?.toSet() ?: emptySet()
         val aosp = when {
-            api <= 10 -> listOf("core.jar", "bouncycastle.jar", "ext.jar", "framework.jar", "android.policy.jar", "services.jar", "core-junit.jar")
-            api <= 18 -> listOf("core.jar", "core-junit.jar", "bouncycastle.jar", "ext.jar", "framework.jar", "framework2.jar", "telephony-common.jar", "voip-common.jar", "mms-common.jar", "android.policy.jar", "services.jar", "apache-xml.jar", "webviewchromium.jar")
-            api <= 20 -> listOf("core.jar", "conscrypt.jar", "okhttp.jar", "core-junit.jar", "bouncycastle.jar", "ext.jar", "framework.jar", "framework2.jar", "telephony-common.jar", "voip-common.jar", "mms-common.jar", "android.policy.jar", "services.jar", "apache-xml.jar", "webviewchromium.jar")
-            api in 21..25 -> listOf("core-libart.jar", "conscrypt.jar", "okhttp.jar", "core-junit.jar", "bouncycastle.jar", "ext.jar", "framework.jar", "telephony-common.jar", "voip-common.jar", "ims-common.jar", "mms-common.jar", "android.policy.jar", "apache-xml.jar")
+            api in 24..25 -> listOf("core-libart.jar", "conscrypt.jar", "okhttp.jar", "core-junit.jar", "bouncycastle.jar", "ext.jar", "framework.jar", "telephony-common.jar", "voip-common.jar", "ims-common.jar", "mms-common.jar", "android.policy.jar", "apache-xml.jar")
             else -> listOf("core-oj.jar", "core-libart.jar", "conscrypt.jar", "okhttp.jar", "bouncycastle.jar", "apache-xml.jar", "ext.jar", "framework.jar", "telephony-common.jar", "voip-common.jar", "ims-common.jar", "android.hidl.base-V1.0-java.jar", "android.hidl.manager-V1.0-java.jar")
         }.filter { it in names }
         val vendorHints = listOf("twframework", "secframework", "sec_", "com.htc.", "HTC", "com.motorola", "com.lge", "lge", "semc", "com.sonyericsson", "miui", "com.qualcomm.qcrilhook", "qcom.fmradio", "framework-miui", "framework-ext", "cm.jar")
@@ -367,8 +325,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         for ((k, v) in deflt) add(k, v)
         for ((k, v) in build) add(k, v)
         for ((k, v) in rcProps) add(k, v)
-        // то, что init.rc 2.x–4.0 выставляет для ActivityManager и сети: без этого system_server падает
-        if (api <= 15) for ((k, v) in LMK_DEFAULTS) add(k, v)
+        // network buffer defaults the firmware may not declare
         for ((k, v) in NET_DEFAULTS) add(k, v)
         val sysDefault = File(root, "system/default.prop")
         if (sysDefault.isFile) PropArea.parseProps(sysDefault.readText()).forEach { (k, v) -> add(k, v) }
@@ -378,7 +335,7 @@ class Analyzer(private val ctx: Context, private val paths: VmPaths, private val
         base.remove("ro.kernel.qemu.gles")
         base["persist.sys.usb.config"] = "none"
         base["DEVICE_PROVISIONED"] = "1"
-        if (!base.containsKey("dalvik.vm.heapsize")) base["dalvik.vm.heapsize"] = if (api >= 14) "256m" else "64m"
+        if (!base.containsKey("dalvik.vm.heapsize")) base["dalvik.vm.heapsize"] = "256m"
         PropArea.create(paths.propsTemplate, api).use { a ->
             var dropped = 0
             for ((k, v) in base) if (!a.put(k, v)) dropped++

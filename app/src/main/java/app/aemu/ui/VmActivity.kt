@@ -889,7 +889,7 @@ class VmActivity : ComponentActivity() {
                 pressed = false
                 if (k == "home") vm.input.home(false)
                 else if (code != 0) vm.input.key(code, false)
-                else if (k == "recents") vm.input.recents(vm.img.api, vm.img.skin)
+                else if (k == "recents") vm.input.recents()
                 else if (k == "dpad" && !moved) vm.input.press(InputService.KEY_CENTER, if (android.os.SystemClock.uptimeMillis() - t0 > 500) 700 else 80)
             }
         }, contentAlignment = Alignment.Center) {
