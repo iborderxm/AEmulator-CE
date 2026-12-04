@@ -1464,6 +1464,37 @@ EXPORT EGLBoolean eglDestroyImageKHR(EGLDisplay d, EGLImageKHR img) {
     SSF(EGLBoolean, DestroyImageKHR, (EGLDisplay, EGLImageKHR));
     return DestroyImageKHR ? DestroyImageKHR(d, img) : 0;
 }
+/* The shape of a YCbCr buffer, left by the engine's gralloc in the buffer's last bytes (grallocwrap/gralloc_wrap.c
+ * keeps the same definition): pad is 0 for NV21, otherwise YV12 with pad being its Y stride. */
+struct yuv_note { uint32_t magic; int32_t w, h; uint32_t pad; };
+#define YUV_NOTE 0x56594541u
+struct aosp_handle { int version, num_fds, num_ints, fd, magic, flags, size, offset; uint64_t base; };
+/* Send the decoder's planes as they are: the host converts them into its RGBA buffer (host.c buf_fill). Doing
+ * the conversion here, in the compositor's thread, held up SurfaceFlinger's queue: the software decoder then
+ * only managed a frame or two per second and the picture looked frozen. */
+static void send_yuv_frame(struct ts *T, struct ANativeWindowBuffer *b, const struct meta_note *note, uint64_t count) {
+    uint8_t *va = buf_lock(b, 0);
+    if (!va) return;
+    const struct aosp_handle *p = b->handle;
+    struct yuv_note *yn = p && p->base && p->size >= 4096 ? (struct yuv_note *)(p->base + (uint64_t)p->size - sizeof(struct yuv_note)) : 0;
+    if (!yn || yn->magic != YUV_NOTE || yn->w != note->w || yn->h != note->h) { buf_unlock(b); return; }
+    long ys, cs; uint32_t n, fmt;
+    if (yn->pad) {          /* YV12: the Y plane, then V and U of half size, rows aligned to 16 (as lock_ycbcr) */
+        ys = yn->pad; cs = (ys / 2 + 15) & ~15;
+        n = (uint32_t)(ys * yn->h + 2L * cs * ((yn->h + 1) / 2));
+        fmt = 0x32315659u; /* HAL_PIXEL_FORMAT_YV12 */
+    } else {                /* NV21: the Y plane, then V and U interleaved, no row padding */
+        ys = yn->w;
+        n = (uint32_t)((long)yn->w * yn->h + (long)yn->w * ((yn->h + 1) / 2));
+        fmt = 0x11;        /* HAL_PIXEL_FORMAT_YCRCB_420_SP */
+    }
+    begin(T, OP_IMAGE_DATA, 36, 36 + BLOB(n));
+    put64(T, note->id); put64(T, count); put32(T, (uint32_t)yn->w); put32(T, (uint32_t)yn->h);
+    put32(T, (uint32_t)ys); put32(T, fmt);
+    putblob(T, va, n);
+    buf_unlock(b);
+}
+
 static void e_glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image) {
     struct ts *T = TS();
     struct ANativeWindowBuffer *b = 0;
@@ -1479,12 +1510,26 @@ static void e_glEGLImageTargetTexture2DOES(GLenum target, GLeglImageOES image) {
      * when the guest's memory changed - what a GPU context drew into it stays. */
     struct meta_note *note = meta_note_at(b->handle);
     int bpp = b->format == 1 || b->format == 2 ? 4 : b->format == 3 ? 3 : b->format == 4 ? 2 : 0;
+    /* A video or camera format: the software decoder's SoftwareRenderer (or the camera) has written YCbCr planes
+     * into the buffer (lock_ycbcr of grallocwrap lays them out). The host takes RGBA only, so a frame is converted
+     * here - without this every video frame stayed black (the decode and the sound were fine, the texture was not
+     * fed). */
+    int yuv = b->format == 0x32315659u /* HAL_PIXEL_FORMAT_YV12 */ || b->format == 0x11 /* NV21 */ ||
+              b->format == 0x23 /* YCbCr_420_888 */;
     if (note && note->magic == META_NOTE && note->id) {
         uint64_t count = note->pad[0];
         begin(T, OP_IMAGE_BIND, 28, 28);
         put32(T, target); put64(T, note->id); put64(T, count); put32(T, w); put32(T, h);
         rsync(T);
         uint32_t wanted = get32v(T);
+        /* A video frame is written by lock_ycbcr, which now bumps the write count in the note: the host wants
+         * the pixels only when the count moved - without the check every composition re-sent the whole frame
+         * and starved the decoder. pad[1] is left alone so gralloc never tries to read host pixels back into
+         * the YCbCr planes. */
+        if (yuv && !bpp) {
+            if (wanted) send_yuv_frame(T, b, note, count);
+            return;
+        }
         /* (it may be drawn into from now on: gralloc asks the host before the memory is read) */
         if (target == 0x0DE1 && !note->pad[1]) note->pad[1] = 1;
         if (!wanted || !bpp) return;

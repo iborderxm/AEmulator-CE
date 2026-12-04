@@ -106,6 +106,9 @@ AEmulator CE：在 Android 手机上运行其他 Android 固件。GPL-3.0，基�
   - bootstrap 以 root 运行，产物归 root；后续非 root 的校验/上传步骤需先 `chmod -R a+rX`（二进制另加 `a+rx`）。
   - PAT 无 repository Administration 写权限：改默认分支的 `PATCH` 返回 403，只能由用户在 Web UI 操作；它能 dispatch 工作流与 SSH 推送。
 
+- guest 视频播放受软解算力限制：`OMX.google.h264.decoder` 纯软解 + SwiftShader 合成下，720×960 H.264 仅 ~0.2 fps，NuPlayer 按音频时钟丢帧，画面基本静止（有声正常）。属算力限制而非 bug，GL 桥 YUV 上传链路本身很快（2026-12-04 实测）。
+- guest 截图验证必须先完整解锁屏幕（`input keyevent 224` + `input swipe` 滑动解锁）；`svc power stayon true` 无效，锁屏截图会造成"画面不变"的假象（2026-12-04 踩坑）。
+
 ## 5. 环境与验证
 
 前置：JDK 21 与 Android SDK 36。SDK 位置用 `ANDROID_HOME` 指向，或在根目录 `local.properties` 写 `sdk.dir=<SDK 路径>`；JDK 通过 `JAVA_HOME` 指定。文档与脚本不要固化机器相关路径。
@@ -208,6 +211,9 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 - **2026-12-04**：aosp9（镜像 `q9c9rx`，API 28）Alook 9.0 仍闪退的补充根因（与 12-03 的 seal 修复不冲突）。Alook 的 `libxwalkcore.so` 中 `ashmem_device_is_supported()`（反汇编 `0x221a178`）按 SDK 分流：SDK<28 直接返回"支持"，`ashmem_get_prot_region()` 走 `ioctl(ASHMEM_GET_PROT_MASK=0x7706)`（runner 用 `F_GET_SEALS` 模拟，返回 5，检查通过）；SDK≥28 则 `stat("/dev/ashmem")` + `fstat(fd)`，要求 `S_IFCHR` 且两者 `st_dev` 相同且非零，否则回退到 `mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE, fd)` 探测——memfd 上该探测必成功 ⇒ 判定"可写" ⇒ `platform_shared_memory_region_android.cc(190)/(54)` CHECK abort。runner 原先虽把两处 stat 伪造成字符设备但 `st_dev=0`；变体 29–37 早已带正确修复（`st->st_dev = 6`，注释 "Chromium compares st_dev"），**28 是唯一漏掉的 SDK≥28 变体**（恰好是分界线），24–27 因 SDK<28 不受影响。修复：`native/guest64/28/run64.c` 的两处 stat/fstat 伪造各加 `st_dev = 6`，仅重建 `libaemu64_28.so`。设备验证：修复后 guest 恢复发出 `0x7706` ioctl，`zygote.log` 无 FATAL/fatal signal，截图显示 Alook 内百度首页完整渲染。排查用的 ioctl/fcntl/mmap 临时探针已在最终构建前移除。详见 `debug-alook-install-aosp7.md` 的 "Follow-up (2026-12-04)" 段。
 
 - **2026-12-04**：补齐 7.0-only 清理的遗留——删除 `jniLibs/arm64-v8a/` 中仍随包分发的 `libaemu64_21/22/23.so` 与 `libbinderd64_21/22/23.so`（共 6 个文件）。依据：`Kernel64` 枚举只有 tag 24–37（无 32），`runner`/`binderd` 文件名由 `Kernel64.tag` 生成，`FirmwareSupport` 拒绝 API<24，故这 6 个库不可能被引用；`assets/engines/n64-21..23` 在此前的清理中已删。验证：`assembleStandardDebug` 与 `testStandardDebugUnitTest` 通过，APK 内 ashmem/binderd 库共 26 个（13 runner + 13 binderd），无 21/22/23 残留。
+
+- **2026-12-04**：修复 aosp9（镜像 `q9c9rx`，API 28）视频播放黑屏——GL 桥 YUV 帧从未上传。根因：`native/glbridge/guest.c` 的 `e_glEGLImageTargetTexture2DOES` 对 YUV 格式（`bpp=0`）直接 return，解码器经 `ANativeWindow`/BufferQueue 送到 SF 的软件 YUV buffer 从未进入 GL 桥。修复四处：① YUV 分支不再走 RGBA 路径，改为 `send_yuv_frame` 零转换紧凑平面直传（YV12 按 `yuv_note.pad`=Y stride 取 stride、NV21 取 `w`，payload 含 w/h/stride/格式 magic，1 MB vs 原 RGBA 2.76 MB），色彩转换（BT.601 limited range + 4:2:0 色度二次采样 `(x>>1)*cstep`）移到 `host.c` 的 `buf_fill` 新增 YUV 分支；② YUV 分支提前 return 不置 `note->pad[1]`，避免 gpu_fetch 把 RGBA 读回 YUV 平面；③ `native/grallocwrap/gralloc_wrap.c` 的 `w_lock_ycbcr` 写打开时递增写计数 `mm->pad[0]++`（视频解码器写帧入口），配合 `OP_IMAGE_BIND` 的 `wanted = b->gen != gen` 门控，只在写计数变化时上传，消除每帧全量重传拖垮解码器；④ YUV 帧同步走 `OP_IMAGE_BIND` + 异步 `OP_IMAGE_DATA`，不阻塞解码线程。重建 32/64 位 gralloc.default.so 与全部 `libGLES_aemu.so`。验证：`screencap`（需先解锁：`input keyevent 224` + `input swipe`）显示正常视频画面、色彩正确；Alook 播放 `test.mp4` 有声有画、浮窗播放器出现。
+- **2026-12-04（限制，非 bug）**：aosp9 视频帧率受软解算力限制。视频链路为 `OMX.google.h264.decoder` 纯软解（720×960@1Mbps）+ SwiftShader 合成 + ptrace/seccomp 拦截环境，host 侧 YUV 上传全链路快（转换 7-25ms、put 1ms、往返 0-4ms），瓶颈在解码器本身：30 秒仅产出 ~6 帧（写计数停在 2，3 个 buffer 轮换），NuPlayer 按音频时钟丢弃迟到视频帧 → 系统播放器表现为"能播完、有声、画面基本静止"；Alook 播放器偶发异常退出。诊断注意：截图前必须完整解锁（`svc power stayon` 无效），否则拿到的是锁屏画面，会出现"三帧相同"的假象。已知问题见第 4 节。
 
 ## 7. 待办
 

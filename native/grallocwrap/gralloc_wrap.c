@@ -177,6 +177,11 @@ static int w_lock_ycbcr(const struct gralloc_module *m, const void *hnd, int usa
     if (e) { dbg_ycbcr(hnd, e, 0); return e; }
     struct yuv_note *n = note_of(hnd);
     if (!va || !n || n->magic != YUV_NOTE) { dbg_ycbcr(hnd, -22, n); real->unlock(real, hnd); return -22; }
+#ifdef AEMU_META
+    /* a count of the times the buffer was opened for writing (as lock above): a video decoder writes every
+     * frame through here, and the GLES bridge sends a frame to the host only when the count moved */
+    if (usage & 0xf0) { struct meta_note *mm = meta_note_at(hnd); if (mm && mm->magic == META_NOTE) mm->pad[0]++; }
+#endif
     out->y = va;
     if (n->pad) {       /* YV12: Y, then V and U planes of half size, rows aligned to 16 */
         long ys = n->pad, cs = (ys / 2 + 15) & ~15;

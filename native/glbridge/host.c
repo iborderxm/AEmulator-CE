@@ -386,14 +386,41 @@ static void buf_mark(uint64_t id) {
     for (int i = 0; i < 512; i++) if (g_buf[i].id == id) { g_buf[i].gpu = 1; break; }
     pthread_mutex_unlock(&g_lock);
 }
+static uint8_t clamp8(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint8_t)v; }
 static void buf_fill(struct hbuf *b, int w, int h, uint32_t stride, uint32_t format, const uint8_t *src, uint32_t n) {
     AHardwareBuffer_Desc d;
     uint8_t *va = 0;
     uint32_t bpp = format == 1 || format == 2 ? 4 : format == 3 ? 3 : format == 4 ? 2 : 0;
-    if (!bpp || stride < (uint32_t)w || (uint64_t)stride * (uint32_t)h * bpp > n) return;
+    /* A video frame arrives as the decoder's YCbCr planes, not RGBA: convert it on the host. The guest's
+     * compositor thread then only copies the smaller block into the stream instead of doing the conversion
+     * itself while SurfaceFlinger waits. */
+    int planar = format == 0x32315659u /* HAL_PIXEL_FORMAT_YV12 */;
+    int semi = format == 0x11u /* NV21 */ || format == 0x23u /* YCbCr_420_888 */;
+    long ys = (long)stride, cs = planar ? ((ys / 2 + 15) & ~15L) : (long)w;
+    uint32_t need = bpp ? (uint32_t)((uint64_t)stride * (uint32_t)h * bpp)
+                  : planar ? (uint32_t)(ys * h + 2L * cs * ((h + 1) / 2))
+                  : semi ? (uint32_t)((long)w * h + (long)w * ((h + 1) / 2)) : 0;
+    if ((!bpp && !planar && !semi) || stride < (uint32_t)w || need > n) return;
     AHardwareBuffer_describe(b->ahb, &d);
     if (AHardwareBuffer_lock(b->ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_RARELY, -1, 0, (void **)&va) != 0 || !va) return;
-    for (int y = 0; y < h; y++) {
+    if (planar || semi) {       /* BT.601 limited range, 4:2:0: two pixels share one chroma sample */
+        const uint8_t *Y = src, *V, *U;
+        long hh = (h + 1) / 2;
+        if (planar) { V = src + ys * h; U = V + cs * hh; }
+        else { V = src + (long)w * h; U = V + 1; }
+        int cstep = planar ? 1 : 2;
+        for (int y = 0; y < h; y++) {
+            const uint8_t *yl = Y + (size_t)y * ys, *vl = V + (size_t)(y >> 1) * cs, *ul = U + (size_t)(y >> 1) * cs;
+            uint32_t *o = (uint32_t *)(va + (size_t)y * d.stride * 4);
+            for (int x = 0; x < w; x++) {
+                int c = (x >> 1) * cstep;
+                int l = (76309 * (yl[x] - 16)) >> 16, u = ul[c] - 128, v = vl[c] - 128;
+                o[x] = (uint32_t)clamp8(l + (104597 * v >> 16))
+                     | (uint32_t)clamp8(l - ((25677 * u + 53288 * v) >> 16)) << 8
+                     | (uint32_t)clamp8(l + (132201 * u >> 16)) << 16 | 0xff000000u;
+            }
+        }
+    } else for (int y = 0; y < h; y++) {
         const uint8_t *s = src + (size_t)y * stride * bpp;
         uint32_t *o = (uint32_t *)(va + (size_t)y * d.stride * 4);
         if (format == 1) memcpy(o, s, (size_t)w * 4);
