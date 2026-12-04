@@ -207,6 +207,8 @@ adb install -r app/build/outputs/apk/standard/debug/app-standard-debug.apk
 
 - **2026-12-04**：aosp9（镜像 `q9c9rx`，API 28）Alook 9.0 仍闪退的补充根因（与 12-03 的 seal 修复不冲突）。Alook 的 `libxwalkcore.so` 中 `ashmem_device_is_supported()`（反汇编 `0x221a178`）按 SDK 分流：SDK<28 直接返回"支持"，`ashmem_get_prot_region()` 走 `ioctl(ASHMEM_GET_PROT_MASK=0x7706)`（runner 用 `F_GET_SEALS` 模拟，返回 5，检查通过）；SDK≥28 则 `stat("/dev/ashmem")` + `fstat(fd)`，要求 `S_IFCHR` 且两者 `st_dev` 相同且非零，否则回退到 `mmap(PROT_READ|PROT_WRITE, MAP_PRIVATE, fd)` 探测——memfd 上该探测必成功 ⇒ 判定"可写" ⇒ `platform_shared_memory_region_android.cc(190)/(54)` CHECK abort。runner 原先虽把两处 stat 伪造成字符设备但 `st_dev=0`；变体 29–37 早已带正确修复（`st->st_dev = 6`，注释 "Chromium compares st_dev"），**28 是唯一漏掉的 SDK≥28 变体**（恰好是分界线），24–27 因 SDK<28 不受影响。修复：`native/guest64/28/run64.c` 的两处 stat/fstat 伪造各加 `st_dev = 6`，仅重建 `libaemu64_28.so`。设备验证：修复后 guest 恢复发出 `0x7706` ioctl，`zygote.log` 无 FATAL/fatal signal，截图显示 Alook 内百度首页完整渲染。排查用的 ioctl/fcntl/mmap 临时探针已在最终构建前移除。详见 `debug-alook-install-aosp7.md` 的 "Follow-up (2026-12-04)" 段。
 
+- **2026-12-04**：补齐 7.0-only 清理的遗留——删除 `jniLibs/arm64-v8a/` 中仍随包分发的 `libaemu64_21/22/23.so` 与 `libbinderd64_21/22/23.so`（共 6 个文件）。依据：`Kernel64` 枚举只有 tag 24–37（无 32），`runner`/`binderd` 文件名由 `Kernel64.tag` 生成，`FirmwareSupport` 拒绝 API<24，故这 6 个库不可能被引用；`assets/engines/n64-21..23` 在此前的清理中已删。验证：`assembleStandardDebug` 与 `testStandardDebugUnitTest` 通过，APK 内 ashmem/binderd 库共 26 个（13 runner + 13 binderd），无 21/22/23 残留。
+
 ## 7. 待办
 
 - 在可用的 GMS 镜像上验证依赖提示（按库名）与 Google 组交互。
