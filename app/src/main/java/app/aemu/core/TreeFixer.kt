@@ -139,6 +139,7 @@ class TreeFixer(
         protectOat()
         fixThemeXml()
         parkWhetstone()
+        parkGatekeeper()
         parkQcomServices()
         makeDataDirs()
         miuiSdkFiles()
@@ -255,6 +256,25 @@ class TreeFixer(
             }
             f.writeText(out.toString())
             log("theme_compatibility.xml: nested comments fixed")
+        }
+    }
+
+    /**
+     * gatekeeperd publishes the "gatekeeper" binder service, and LockPatternUtils takes it as the mark of a secure
+     * lock screen: isLockScreenDisabled() then early-returns for the system user, so neither
+     * config_disableLockscreenByDefault nor our lockscreen.disabled=1 ever reaches KeyguardViewMediator. No
+     * credential is ever set inside the guest, so nothing legitimately needs gatekeeper; the rc and the binary are
+     * set aside so init neither declares nor fails the service.
+     */
+    private fun parkGatekeeper() {
+        val parked = File(root, "system/.aemu-parked")
+        for (rel in listOf("system/etc/init/gatekeeperd.rc", "system/bin/gatekeeperd")) {
+            val f = File(root, rel)
+            if (!f.isFile || isLink(f)) continue
+            parked.mkdirs()
+            val dst = File(parked, rel.replace('/', '#'))
+            if (dst.exists()) continue
+            if (f.renameTo(dst)) log("gatekeeperd: set aside (otherwise the keyguard cannot be disabled)")
         }
     }
 
@@ -1561,6 +1581,7 @@ class TreeFixer(
 
     /** Экран не гаснет, данные «включены»: прямо в базе настроек (есть после первой загрузки). */
     fun noScreenSleep() {
+        disableLockscreen()
         val db = File(root, "data/data/com.android.providers.settings/databases/settings.db")
         // settings.db is absent on the first boot (PMS creates it later). Write the XML settings files: PMS reads
         // them as a fallback, and device_provisioned==1 takes effect before the wizard can start. Factory
@@ -1582,6 +1603,9 @@ class TreeFixer(
                 put("global", "package_verifier_enable", "0")
                 put("global", "install_non_market_apps", "1")
                 put("secure", "install_non_market_apps", "1")
+                // LockPatternUtils.isLockScreenDisabled() reads config_disableLockscreenByDefault OR this key:
+                // setting it disables the keyguard without an overlay of framework-res (no gatekeeper here)
+                put("secure", "lockscreen.disabled", "1")
                 put("global", "verifier_verify_adb_installs", "0")
                 // the first-run wizard is marked done: otherwise Home opens it (a black screen for minutes on Samsung)
                 put("global", "device_provisioned", "1")
@@ -1589,6 +1613,30 @@ class TreeFixer(
             }
         }.onFailure { log("settings: database failed to open: ${it.message}") }
         disableSetupWizards()
+    }
+
+    /**
+     * LockSettingsService migrates lockscreen.disabled from Settings.Secure into its own per-user database on
+     * the first boot (migrated_lockscreen_disabled=true) and serves LockPatternUtils from there afterwards:
+     * the Settings.Secure value is then dead, so the keyguard comes back on images that already booted.
+     * Write the migrated row directly; on a not-yet-migrated image the Settings.Secure write in noScreenSleep()
+     * migrates as 1 instead, and this database is not there yet.
+     */
+    private fun disableLockscreen() {
+        val lockDb = File(root, "data/system/locksettings.db")
+        if (!lockDb.isFile) return
+        runCatching {
+            SQLiteDatabase.openDatabase(lockDb.absolutePath, null, SQLiteDatabase.OPEN_READWRITE).use { d ->
+                val has = runCatching {
+                    d.rawQuery("SELECT name FROM sqlite_master WHERE type='table' AND name='locksettings'", null).use { it.count > 0 }
+                }.getOrDefault(false)
+                if (has) {
+                    val cv = android.content.ContentValues().apply { put("name", "lockscreen.disabled"); put("user", 0); put("value", "1") }
+                    if (d.update("locksettings", cv, "name=? AND user=0", arrayOf("lockscreen.disabled")) == 0)
+                        d.insert("locksettings", null, cv)
+                }
+            }
+        }.onFailure { log("locksettings: failed to open: ${it.message}") }
     }
 
     /**
@@ -1609,6 +1657,7 @@ class TreeFixer(
             Triple("global", "device_provisioned", "1"),
             Triple("secure", "user_setup_complete", "1"),
             Triple("secure", "install_non_market_apps", "1"),
+            Triple("secure", "lockscreen.disabled", "1"),
         )
         for ((table, list) in values.groupBy { it.first }) {
             val f = File(root, "data/system/users/0/settings_$table.xml")
