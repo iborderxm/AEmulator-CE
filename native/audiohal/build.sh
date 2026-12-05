@@ -14,6 +14,14 @@ mkdir -p "$(dirname "$OUT")"
 # (kernel 35 and later, under the audio@7.0 wrapper: TAG=35 ARM64_DEFS="-DAEMU_TAIL=32 -DAEMU_LATER=32")
 "$BIN/clang" --target=aarch64-linux-android26 -Os -fPIC -shared   -nostdlib -ffreestanding -fno-builtin -fvisibility=hidden -fno-stack-protector $ARM64_DEFS   -Wl,-z,norelro -Wl,--build-id=none -Wl,-soname,audio.primary.default.so   -o "$(dirname "$OUT")/../n64-${TAG:-27}/vendor#lib64#hw#audio.primary.default.so" audio_hal.c -lc
 "$BIN/llvm-strip" "$(dirname "$OUT")/../n64-${TAG:-27}/vendor#lib64#hw#audio.primary.default.so" 2>/dev/null || true
+# pre-Treble arm64 (7.0/7.1): audioserver is a 64-bit program and loads the primary module straight
+# from /system/lib64/hw/audio.primary.default.so (no HIDL service, no vendor side)
+for T in 24 25; do
+  "$BIN/clang" --target=aarch64-linux-android26 -Os -fPIC -shared -nostdlib -ffreestanding -fno-builtin -fvisibility=hidden -fno-stack-protector \
+    -Wl,-z,norelro -Wl,--build-id=none -Wl,-soname,audio.primary.default.so \
+    -o "$(dirname "$OUT")/../n64-$T/system#lib64#hw#audio.primary.default.so" audio_hal.c -lc
+  "$BIN/llvm-strip" "$(dirname "$OUT")/../n64-$T/system#lib64#hw#audio.primary.default.so" 2>/dev/null || true
+done
 # Android 4.0 (ICS) variant: older audio_hw_device / open_output_stream layout
 "$BIN/clang" --target=armv7a-linux-androideabi21 -march=armv7-a -mthumb -mfloat-abi=softfp -Os -fPIC -shared \
   -nostdlib -ffreestanding -fno-builtin -fvisibility=hidden -fno-stack-protector -DAEMU_ICS \

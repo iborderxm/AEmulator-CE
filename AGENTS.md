@@ -124,6 +124,7 @@ adb shell "cat /sdcard/ui.xml"
 - `MainActivity.onCreate` 只在 `savedInstanceState == null` 时处理启动 Intent，防止旋转后重复导入。
 - 修改镜像树的实现应复用 `Trimmer`、`ImageStore.wipe`、`ImageOperationLock`，不要在 UI 层直接操作文件。
 - 提交前至少运行一次 `assembleStandardDebug`；不要提交 `keystore.properties` 或签名产物。
+- AOSP源码可以通过镜像站获取: https://mirrors.tuna.tsinghua.edu.cn/git/AOSP/
 
 ## 项目记忆
 
