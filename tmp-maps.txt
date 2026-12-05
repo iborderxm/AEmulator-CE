@@ -1,1 +1,0 @@
-﻿cat: /proc/31190/maps: Permission denied

@@ -553,6 +553,19 @@ class TreeFixer(
                 }
             })
             val size = runCatching { EngineAssets.size(ctx, asset) }.getOrDefault(-1L)
+            if (n.startsWith("system#lib") && n.endsWith("#libstagefright_soft_avcdec.so")) {
+                // The codec shim delegates to the original decoder. Each
+                // directory's original is ABI-matched to the libstagefright_omx
+                // of its own linker namespace, so copy the SAME directory's
+                // parked file (not system/lib's) into a sibling with a new name
+                // that a relative-name dlopen can find in that namespace.
+                val parked = File(root, "system/.aemu-parked/$n")
+                val copy = File(root, n.replace("libstagefright_soft_avcdec.so", "libaemu_avcdec_orig.so").replace('#', '/'))
+                if (parked.isFile && !copy.isFile) runCatching {
+                    parked.copyTo(copy)
+                    copy.setReadable(true, false); copy.setExecutable(true, false)
+                }
+            }
             if (dst.isFile && size >= 0 && dst.length() == size && sameContent(asset, dst)) continue
             runCatching {
                 dst.parentFile?.mkdirs()
@@ -561,6 +574,13 @@ class TreeFixer(
                     val parked = File(root, "system/.aemu-parked/$n")
                     parked.parentFile?.mkdirs()
                     if (!parked.exists()) dst.renameTo(parked)
+                    // The codec shim (n64-28) delegates to the original software
+                    // decoder. dlopen'ing the parked copy fails because the
+                    // linker namespace of vndk-27 cannot reach .aemu-parked;
+                    // keep a sibling copy in system/lib where it is reachable.
+                    if (n == "system#lib#libstagefright_soft_avcdec.so") {
+                        runCatching { parked.copyTo(File(root, "system/lib/libaemu_avcdec_orig.so"), true) }
+                    }
                 }
                 EngineAssets.open(ctx, asset).use { i -> dst.outputStream().use { o -> i.copyTo(o) } }
                 dst.setReadable(true, false); dst.setExecutable(true, false)

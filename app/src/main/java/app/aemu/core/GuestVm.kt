@@ -132,6 +132,8 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
     val mic = AudioIn(ctx, paths.root, ::log)
     /** the phone's cameras for the guest (camera HAL → /dev/socket/aemu_cam) */
     val camera = CameraFeed(ctx, paths, ::log)
+    /** host hardware video decoding for the guest OMX shim (→ /dev/socket/aemu_codec) */
+    val codec = CodecHost(paths, ::log)
     @Volatile private var lmk: GuestLmk? = null
     val net = NetProxy(ctx, paths, ::log)
     private val dns = DnsProxy(paths, ::log)
@@ -571,6 +573,7 @@ class GuestVm(val ctx: Context, val img: GuestImage) {
         sensors.start()
         mic.start()
         camera.start()
+        codec.start()
         logd.start()
         runCatching { dns.ensure() }
         // the RAM the guest is told it has (its /proc/meminfo, scaled by the kernel): the framework sizes its background by it
